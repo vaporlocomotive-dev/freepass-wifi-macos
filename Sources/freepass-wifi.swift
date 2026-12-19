@@ -16,6 +16,7 @@ let userAgent =
 let stageKeys = "State:/Network/Interface/[^/]+/CaptiveNetwork"
 let claimedStage = "ThirdPartyApp"
 let httpTimeout = 8
+let maxResponseBytes = 1 << 20
 let lookupTimeout = 4.0
 let openWait = 30.0
 let retryWindow = 10.0
@@ -250,6 +251,7 @@ struct Response {
 func receive(_ socket: Int32) throws -> Response {
     var buffer = Data()
     var closed = false
+    var response = Response()
 
     func fill() throws {
         var chunk = [UInt8](repeating: 0, count: 65536)
@@ -259,6 +261,9 @@ func receive(_ socket: Int32) throws -> Response {
         }
         closed = count == 0
         buffer.append(contentsOf: chunk[..<count])
+        if buffer.count + response.body.count > maxResponseBytes {
+            throw Failure.network("response too large")
+        }
     }
 
     func take(through marker: Data) throws -> Data {
@@ -291,7 +296,6 @@ func receive(_ socket: Int32) throws -> Response {
         return String(decoding: raw, as: UTF8.self)
     }
 
-    var response = Response()
     let statusLine = try line().split(separator: " ", maxSplits: 2)
     guard statusLine.count >= 2, statusLine[0].hasPrefix("HTTP/"), let status = Int(statusLine[1]) else {
         throw Failure.network("BadStatusLine")
@@ -643,6 +647,7 @@ func commandRun() -> Int32 {
     dispatchMain()
 }
 
+#if !TESTING
 switch Array(CommandLine.arguments.dropFirst()) {
 case ["on"]: exit(commandOn())
 case ["off"]: exit(commandOff())
@@ -653,3 +658,4 @@ default:
     FileHandle.standardError.write(Data((usage + "\n").utf8))
     exit(2)
 }
+#endif
