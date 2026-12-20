@@ -17,14 +17,17 @@ freepass-wifi의 macOS 판에 관심을 가져 주셔서 감사합니다. 모든
 ```
 swiftc -O -swift-version 5 -module-name FreepassWifi -o "$TMPDIR/freepass-wifi" Sources/freepass-wifi.swift
 "$TMPDIR/freepass-wifi" --help
+cat Sources/freepass-wifi.swift Tests/main.swift | swiftc -O -swift-version 5 -DTESTING -module-name FreepassWifiTests -o "$TMPDIR/freepass-wifi-tests" -
+"$TMPDIR/freepass-wifi-tests"
 ```
 
-테스트는 따로 없습니다. 인증 과정은 매장에서만 확인할 수 있습니다.
+오프라인 로직은 `Tests/main.swift`로 테스트합니다. 실제 인증 과정은 매장에서만 확인할 수 있습니다.
+개발 중에는 `freepass-wifi on`이나 `off`를 실행하지 마세요. 설치된 서비스를 재시작하거나 중지합니다. `status`는 읽기 전용입니다.
 
 ## 지켜야 할 규칙
 
 - 요청은 브라우저와 똑같이 보냅니다. 헤더 순서, 쿠키, 폼 인코딩, HTTP/1.1까지 맞춥니다. 인증 페이지가 이 중 무엇을 확인하는지 알 수 없기 때문입니다.
-- 모든 연결은 `IP_BOUND_IF`로 와이파이 인터페이스에 묶습니다. `CNMarkPortalOffline`은 호출하지 않습니다. 처리에 실패하면 브라우저로 인증 페이지를 엽니다.
+- DNS 조회와 TCP 연결은 모두 와이파이 인터페이스에 묶습니다(`DNSServiceGetAddrInfo` + `IP_BOUND_IF`). `CNMarkPortalOffline`은 호출하지 않습니다. 처리에 실패하면 브라우저로 인증 페이지를 엽니다.
 - 데이터는 `first.wifi.olleh.com/starbucks/` 아래로만 POST합니다.
 - 연결 단계가 `ThirdPartyApp`일 때만 동작합니다. 그것만으로 등록한 SSID에서만 동작하게 됩니다.
 - 인증 페이지의 정해진 흐름에 필요한 것만 다룹니다. 범용 URL·HTTP 기능은 넣지 않습니다.
