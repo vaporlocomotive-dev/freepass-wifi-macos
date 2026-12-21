@@ -94,6 +94,62 @@ do {
     print("FAIL: giant header line threw \(error)")
 }
 
+do {
+    let headerLine = "X-Pad: " + String(repeating: "A", count: 16_000) + "\r\n"
+    _ = try receiveFeed(
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+            + String(repeating: headerLine, count: 100) + "\r\n")
+    failed += 1
+    print("FAIL: header flood exceeding 1MB was accepted")
+} catch let Failure.network(reason) where reason == "response too large" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: header flood threw \(error)")
+}
+
+do {
+    _ = try receiveFeed(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+    failed += 1
+    print("FAIL: ambiguous TE+CL response was accepted")
+} catch let Failure.network(reason) where reason == "ambiguous framing" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: ambiguous TE+CL threw \(error)")
+}
+
+// MARK: Form parsing
+
+do {
+    let sample = """
+        <format></format>
+        <form id="f" action="/starbucks/index_kr.html">
+          <input type="hidden" name="firstflag" value="starbucks">
+          <input value="sample" name="ip">
+        </form>
+        """
+    let parsed = hiddenForm(sample)
+    checkEqual(parsed?.action, "/starbucks/index_kr.html", "hiddenForm reads action")
+    checkEqual(lookup(parsed?.fields ?? [], "firstflag"), "starbucks", "hiddenForm reads name before value")
+    checkEqual(lookup(parsed?.fields ?? [], "ip"), "sample", "hiddenForm reads value before name")
+}
+
+do {
+    check(hiddenForm("<form action=\"/starbucks/x\"><input data-name=\"a\" value=\"1\"></form>")?.fields.isEmpty == true, "hiddenForm ignores data-name")
+    check(hiddenForm("<form data-action=\"/starbucks/x\"></form>") == nil, "hiddenForm ignores data-action")
+    let start = ProcessInfo.processInfo.systemUptime
+    check(hiddenForm(String(repeating: "<form>", count: 5_000)) == nil, "hiddenForm rejects unclosed forms")
+    check(hiddenForm(String(repeating: "<form>", count: 5_000) + "</form>") == nil, "hiddenForm skips actionless forms linearly")
+    check(hiddenForm(String(repeating: "<form ", count: 5_000)) == nil, "hiddenForm handles unterminated tags")
+    check(
+        hiddenForm("<form action=\"/starbucks/x\">" + String(repeating: "<input ", count: 5_000) + "</form>")?.fields.isEmpty == true,
+        "hiddenForm handles unterminated input tags")
+    let elapsed = ProcessInfo.processInfo.systemUptime - start
+    check(elapsed < 1.0, "hiddenForm finishes adversarial inputs quickly (\(elapsed)s)")
+}
+
 // MARK: Masking
 
 check(

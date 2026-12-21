@@ -250,6 +250,7 @@ struct Response {
 
 func receive(_ socket: Int32) throws -> Response {
     var buffer = Data()
+    var totalBytes = 0
     var closed = false
     var response = Response()
 
@@ -260,10 +261,11 @@ func receive(_ socket: Int32) throws -> Response {
             throw errno == EAGAIN ? Failure.network("timed out") : systemFailure()
         }
         closed = count == 0
-        buffer.append(contentsOf: chunk[..<count])
-        if buffer.count + response.body.count > maxResponseBytes {
+        totalBytes += count
+        if totalBytes > maxResponseBytes {
             throw Failure.network("response too large")
         }
+        buffer.append(contentsOf: chunk[..<count])
     }
 
     func take(through marker: Data) throws -> Data {
@@ -307,6 +309,11 @@ func receive(_ socket: Int32) throws -> Response {
         guard let colon = header.firstIndex(of: ":") else { continue }
         response.headers.append(
             (String(header[..<colon]), header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)))
+    }
+    let hasTransferEncoding = !response.header("Transfer-Encoding").isEmpty
+    let hasContentLength = !response.header("Content-Length").isEmpty
+    if hasTransferEncoding && hasContentLength {
+        throw Failure.network("ambiguous framing")
     }
     if response.header("Transfer-Encoding").contains(where: { $0.lowercased().contains("chunked") }) {
         while true {
@@ -403,15 +410,71 @@ final class Session {
 
 // MARK: Portal
 
-func hiddenForm(_ text: String) -> (action: String, fields: Fields)? {
-    guard let form = groups(#"<form\b([^>]*)>(.*?)</form>"#, text, [.dotMatchesLineSeparators, .caseInsensitive]).first,
-        let action = groups(#"action="([^"]*)""#, form[0], .caseInsensitive).first
+func matchFirst(_ regex: NSRegularExpression, _ text: String) -> String? {
+    let source = text as NSString
+    guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: source.length)),
+        match.numberOfRanges > 1
     else { return nil }
-    var fields: Fields = []
-    for input in groups(#"<input[^>]*name="([^"]+)"[^>]*value="([^"]*)""#, form[1], .caseInsensitive) {
-        assign(&fields, input[0], input[1])
+    let range = match.range(at: 1)
+    return range.location == NSNotFound ? "" : source.substring(with: range)
+}
+
+func hiddenForm(_ text: String) -> (action: String, fields: Fields)? {
+    guard var nextClose = text.range(of: "</form>", options: .caseInsensitive) else {
+        return nil
     }
-    return (action[0], fields)
+    let actionRegex = try! NSRegularExpression(pattern: #"(?:^|\s)action="([^"]*)""#, options: .caseInsensitive)
+    let nameRegex = try! NSRegularExpression(pattern: #"(?:^|\s)name="([^"]+)""#, options: .caseInsensitive)
+    let valueRegex = try! NSRegularExpression(pattern: #"(?:^|\s)value="([^"]*)""#, options: .caseInsensitive)
+    var cursor = text.startIndex
+    while let openRange = text.range(of: "<form", options: .caseInsensitive, range: cursor..<text.endIndex) {
+        let after = openRange.upperBound
+        if after < text.endIndex {
+            let next = text[after]
+            if next.isLetter || next.isNumber || next == "_" || next == "-" {
+                cursor = after
+                continue
+            }
+        }
+        guard let tagEnd = text.range(of: ">", range: after..<text.endIndex) else {
+            break
+        }
+        let bodyStart = tagEnd.upperBound
+        cursor = bodyStart
+        if bodyStart > nextClose.lowerBound {
+            guard let found = text.range(of: "</form>", options: .caseInsensitive, range: bodyStart..<text.endIndex) else {
+                break
+            }
+            nextClose = found
+        }
+        let attributes = String(text[after..<tagEnd.lowerBound])
+        guard !attributes.isEmpty, let action = matchFirst(actionRegex, attributes) else {
+            continue
+        }
+        let body = String(text[bodyStart..<nextClose.lowerBound])
+        var fields: Fields = []
+        var inputCursor = body.startIndex
+        while let inputOpen = body.range(of: "<input", options: .caseInsensitive, range: inputCursor..<body.endIndex) {
+            let inputAfter = inputOpen.upperBound
+            if inputAfter < body.endIndex {
+                let next = body[inputAfter]
+                if next.isLetter || next.isNumber || next == "_" || next == "-" {
+                    inputCursor = inputAfter
+                    continue
+                }
+            }
+            guard let inputEnd = body.range(of: ">", range: inputAfter..<body.endIndex) else {
+                break
+            }
+            inputCursor = inputEnd.upperBound
+            let tag = String(body[inputAfter..<inputEnd.lowerBound])
+            if let name = matchFirst(nameRegex, tag), let value = matchFirst(valueRegex, tag) {
+                assign(&fields, name, value)
+            }
+        }
+        return (action, fields)
+    }
+    return nil
 }
 
 func consentFields(_ text: String) throws -> Fields {
