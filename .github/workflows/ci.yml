@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain info
+        run: |
+          swiftc --version
+          sw_vers
+
+      - name: Build release binary
+        run: swiftc -O -swift-version 5 -module-name FreepassWifi -o "$RUNNER_TEMP/freepass-wifi" Sources/freepass-wifi.swift
+
+      - name: Smoke check
+        run: '"$RUNNER_TEMP/freepass-wifi" --help'
+
+      - name: Run offline tests
+        run: |
+          if [ -f Tests/main.swift ]; then
+            cat Sources/freepass-wifi.swift Tests/main.swift | swiftc -swift-version 5 -DTESTING -module-name FreepassWifiTests -o "$RUNNER_TEMP/freepass-wifi-tests" -
+            "$RUNNER_TEMP/freepass-wifi-tests"
+          else
+            echo "No Tests/main.swift present; skipping offline tests."
+          fi
