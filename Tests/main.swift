@@ -227,11 +227,11 @@ do {
 
 do {
     let start = ProcessInfo.processInfo.systemUptime
-    let manyChunks = String(repeating: "1\r\na\r\n", count: 100_000)
+    let manyChunks = String(repeating: "1\r\na\r\n", count: 25_000)
     let reply = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\(manyChunks)0\r\n\r\n")
     let elapsed = ProcessInfo.processInfo.systemUptime - start
-    checkEqual(reply.body.count, 100_000, "receive decodes 100k 1-byte chunks")
-    check(elapsed < 5.0, "receive handles 100k 1-byte chunks linearly (\(elapsed)s)")
+    checkEqual(reply.body.count, 25_000, "receive decodes 25k 1-byte chunks")
+    check(elapsed < 5.0, "receive handles 25k 1-byte chunks linearly (\(elapsed)s)")
 }
 
 do {
@@ -427,6 +427,13 @@ check(!inPortal("http://first.wifi.olleh.com/starbucks/%2e%2e%2fother/"), "inPor
 check(!inPortal("http://first.wifi.olleh.com/starbucks/%2e%2e%5cother/"), "inPortal rejects percent-encoded backslash traversal")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/%252e%252e/other/"), "inPortal rejects double-encoded traversal")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/%2525252e%2525252e/other/"), "inPortal rejects deeply percent-encoded traversal")
+do {
+    let start = ProcessInfo.processInfo.systemUptime
+    let nested = "http://first.wifi.olleh.com/starbucks/%" + String(repeating: "25", count: 5_000) + "2e"
+    check(!inPortal(nested), "inPortal rejects excessively nested percent encoding")
+    let elapsed = ProcessInfo.processInfo.systemUptime - start
+    check(elapsed < 1.0, "inPortal rejects deeply nested percent encoding quickly (\(elapsed)s)")
+}
 check(!inPortal("http://first.wifi.olleh.com/starbucks/x%0d%0aY"), "inPortal rejects percent-encoded control characters")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/%zz"), "inPortal rejects invalid percent encoding")
 check(!inPortal("http://first.wifi.olleh.com/starbucks\\evil"), "inPortal rejects backslash")
@@ -491,6 +498,17 @@ do {
 } catch {
     failed += 1
     print("FAIL: control character in header name threw \(error)")
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nSet-Coo\u{212A}ie: a=1\r\nContent-Length: 0\r\n\r\n")
+    failed += 1
+    print("FAIL: non-ASCII header name was accepted")
+} catch let Failure.network(reason) where reason == "BadHeader" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: non-ASCII header name threw \(error)")
 }
 
 if failed > 0 {

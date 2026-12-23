@@ -147,15 +147,15 @@ func inPortal(_ url: String) -> Bool {
         !target.path.contains("\\")
     else { return false }
     var decoded = target.path
-    while true {
+    for _ in 0..<8 {
         guard let next = decoded.removingPercentEncoding else { return false }
         if hasControl(next) || next.contains("\\") || next.split(separator: "/").contains("..") {
             return false
         }
-        if next == decoded { break }
+        if next == decoded { return true }
         decoded = next
     }
-    return true
+    return false
 }
 
 func masked(_ url: String) -> String {
@@ -369,7 +369,7 @@ func receive(_ socket: Int32) throws -> Response {
         if header.isEmpty { break }
         guard let colon = header.firstIndex(of: ":") else { continue }
         let name = String(header[..<colon])
-        guard !name.isEmpty, !name.contains(where: { $0.isWhitespace }), !hasControl(name) else {
+        guard !name.isEmpty, name.unicodeScalars.allSatisfy({ (0x21...0x7E).contains($0.value) }) else {
             throw Failure.network("BadHeader")
         }
         response.headers.append(
