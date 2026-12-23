@@ -45,7 +45,9 @@ func feed(_ bytes: Data) throws -> Int32 {
 }
 
 func receiveFeed(_ text: String) throws -> Response {
-    try receive(feed(Data(text.utf8)))
+    let fd = try feed(Data(text.utf8))
+    defer { close(fd) }
+    return try receive(fd)
 }
 
 // MARK: Receive size cap
@@ -120,6 +122,84 @@ do {
     print("FAIL: ambiguous TE+CL threw \(error)")
 }
 
+do {
+    _ = try receiveFeed(
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello")
+    failed += 1
+    print("FAIL: conflicting Content-Length headers were accepted")
+} catch let Failure.network(reason) where reason == "ambiguous framing" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: conflicting Content-Length threw \(error)")
+}
+
+do {
+    let reply = try receiveFeed(
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
+    checkEqual(reply.text, "hello", "receive accepts matching duplicate Content-Length")
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\nhello")
+    failed += 1
+    print("FAIL: negative Content-Length was accepted")
+} catch let Failure.network(reason) where reason == "ambiguous framing" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: negative Content-Length threw \(error)")
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\nhi")
+    failed += 1
+    print("FAIL: oversized declared Content-Length was accepted")
+} catch let Failure.network(reason) where reason == "response too large" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: oversized declared Content-Length threw \(error)")
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello")
+    failed += 1
+    print("FAIL: non-chunked Transfer-Encoding was accepted")
+} catch let Failure.network(reason) where reason == "ambiguous framing" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: non-chunked Transfer-Encoding threw \(error)")
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabcGARBAGE\r\n0\r\n\r\n")
+    failed += 1
+    print("FAIL: malformed chunk terminator was accepted")
+} catch let Failure.network(reason) where reason == "IncompleteRead" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: malformed chunk terminator threw \(error)")
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1000000\r\nhi")
+    failed += 1
+    print("FAIL: oversized declared chunk size was accepted")
+} catch let Failure.network(reason) where reason == "response too large" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: oversized declared chunk size threw \(error)")
+}
+
+do {
+    let reply = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
+    checkEqual(reply.text, "abcde", "receive decodes valid chunked response")
+}
+
 // MARK: Form parsing
 
 do {
@@ -150,11 +230,79 @@ do {
     check(elapsed < 1.0, "hiddenForm finishes adversarial inputs quickly (\(elapsed)s)")
 }
 
+// MARK: Consent fields
+
+do {
+    let sample = """
+        $.ajax({
+            type: 'POST',
+            data: {
+                'firstflag': 'starbucks',
+                'devicecode': device,
+                'ssid': 'kt_starbucks'
+            },
+            url: 'auth_issue.php'
+        });
+        """
+    let parsed = try consentFields(sample)
+    checkEqual(lookup(parsed, "firstflag"), "starbucks", "consentFields reads quoted string")
+    checkEqual(lookup(parsed, "devicecode"), "pc", "consentFields maps device to pc")
+    checkEqual(lookup(parsed, "ssid"), "kt_starbucks", "consentFields reads ssid")
+
+    let start = ProcessInfo.processInfo.systemUptime
+    let adversarial = String(repeating: "data:{", count: 5_000)
+    do {
+        _ = try consentFields(adversarial)
+        failed += 1
+        print("FAIL: adversarial consentFields input was accepted")
+    } catch Failure.unrecognized {
+        passed += 1
+    }
+    let elapsed = ProcessInfo.processInfo.systemUptime - start
+    check(elapsed < 1.0, "consentFields rejects adversarial input quickly (\(elapsed)s)")
+}
+
+// MARK: Request header injection guard
+
+do {
+    let session = Session(0)
+    for badURL in [
+        "http://first.wifi.olleh.com/starbucks/x\r\nInjected: 1",
+        "http://first.wifi.olleh.com/starbucks/x HTTP/1.1",
+        "http://first.wifi.olleh.com\r\nEvil: 1/starbucks/",
+    ] {
+        do {
+            _ = try session.request(badURL)
+            failed += 1
+            print("FAIL: bad URL was accepted: \(badURL.debugDescription)")
+        } catch Failure.unrecognized {
+            passed += 1
+        } catch {
+            failed += 1
+            print("FAIL: bad URL threw \(error)")
+        }
+    }
+    do {
+        _ = try session.request("http://first.wifi.olleh.com/starbucks/", referer: "http://a\r\nX: 1")
+        failed += 1
+        print("FAIL: CRLF referer was accepted")
+    } catch Failure.unrecognized {
+        passed += 1
+    } catch {
+        failed += 1
+        print("FAIL: CRLF referer threw \(error)")
+    }
+}
+
 // MARK: Masking
 
 check(
     masked("http://first.wifi.olleh.com/starbucks/x?ID=abc&ssid=KT").contains("ID=<masked>"),
     "masked hides ID")
+check(
+    masked("http://first.wifi.olleh.com/starbucks/x?id=abc&MAC=aa:bb&ssid=KT").contains("id=<masked>")
+        && masked("http://first.wifi.olleh.com/starbucks/x?id=abc&MAC=aa:bb&ssid=KT").contains("MAC=<masked>"),
+    "masked hides secret keys case-insensitively")
 check(
     masked("http://first.wifi.olleh.com/starbucks/x?ID=abc&ssid=KT").contains("ssid=KT"),
     "masked keeps other keys")
@@ -163,6 +311,10 @@ check(
 
 check(inPortal("http://first.wifi.olleh.com/starbucks/auth_issue.php"), "inPortal accepts the portal")
 check(!inPortal("http://first.wifi.olleh.com/other/"), "inPortal rejects another path")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/../other/"), "inPortal rejects dot-dot path traversal")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/%2e%2e/other/"), "inPortal rejects percent-encoded traversal")
+check(!inPortal("http://first.wifi.olleh.com/starbucks\\evil"), "inPortal rejects backslash")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/x\r\nY: 1"), "inPortal rejects control characters")
 check(!inPortal("https://first.wifi.olleh.com/starbucks/"), "inPortal rejects https")
 check(!inPortal("http://first.wifi.olleh.com.evil.test/starbucks/"), "inPortal rejects a suffix host")
 

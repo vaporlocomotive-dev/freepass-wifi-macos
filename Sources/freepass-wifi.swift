@@ -20,7 +20,7 @@ let maxResponseBytes = 1 << 20
 let lookupTimeout = 4.0
 let openWait = 30.0
 let retryWindow = 10.0
-let secretKeys: Set = ["ID", "ip", "mac", "ap_mac"]
+let secretKeys: Set = ["id", "ip", "mac", "ap_mac"]
 
 var store: SCDynamicStore?
 var settled = Set<String>()
@@ -136,17 +136,26 @@ func join(_ base: String, _ reference: String) -> String {
     return origin.root + directory + reference
 }
 
+func hasControl(_ text: String) -> Bool {
+    text.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+}
+
 func inPortal(_ url: String) -> Bool {
     let target = Address(url)
-    return target.scheme == "http" && target.host.lowercased() == portalHost
-        && target.path.hasPrefix(portalPath)
+    guard target.scheme == "http", target.host.lowercased() == portalHost,
+        target.path.hasPrefix(portalPath), !hasControl(target.path), !hasControl(target.query),
+        !target.path.contains("\\")
+    else { return false }
+    return !target.path.split(separator: "/").contains {
+        $0 == ".." || $0.removingPercentEncoding == ".."
+    }
 }
 
 func masked(_ url: String) -> String {
     var target = Address(url)
     target.query = target.query.split(separator: "&").map { pair in
         let parts = pair.split(separator: "=", maxSplits: 1)
-        return parts.count == 2 && secretKeys.contains(String(parts[0])) ? "\(parts[0])=<masked>" : String(pair)
+        return parts.count == 2 && secretKeys.contains(parts[0].lowercased()) ? "\(parts[0])=<masked>" : String(pair)
     }.joined(separator: "&")
     return target.string
 }
@@ -231,6 +240,7 @@ func sendAll(_ socket: Int32, _ data: Data) throws {
     var offset = 0
     while offset < data.count {
         let sent = data.withUnsafeBytes { Darwin.send(socket, $0.baseAddress! + offset, data.count - offset, 0) }
+        if sent < 0 && errno == EINTR { continue }
         guard sent > 0 else { throw systemFailure() }
         offset += sent
     }
@@ -256,7 +266,10 @@ func receive(_ socket: Int32) throws -> Response {
 
     func fill() throws {
         var chunk = [UInt8](repeating: 0, count: 65536)
-        let count = recv(socket, &chunk, chunk.count, 0)
+        var count = 0
+        repeat {
+            count = recv(socket, &chunk, chunk.count, 0)
+        } while count < 0 && errno == EINTR
         if count < 0 {
             throw errno == EAGAIN ? Failure.network("timed out") : systemFailure()
         }
@@ -310,22 +323,44 @@ func receive(_ socket: Int32) throws -> Response {
         response.headers.append(
             (String(header[..<colon]), header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)))
     }
-    let hasTransferEncoding = !response.header("Transfer-Encoding").isEmpty
-    let hasContentLength = !response.header("Content-Length").isEmpty
-    if hasTransferEncoding && hasContentLength {
+    let transferEncodings = response.header("Transfer-Encoding")
+    let contentLengths = response.header("Content-Length")
+    if !transferEncodings.isEmpty && !contentLengths.isEmpty {
         throw Failure.network("ambiguous framing")
     }
-    if response.header("Transfer-Encoding").contains(where: { $0.lowercased().contains("chunked") }) {
+    if !transferEncodings.isEmpty {
+        guard transferEncodings.contains(where: { $0.lowercased().contains("chunked") }) else {
+            throw Failure.network("ambiguous framing")
+        }
         while true {
             let field = try line().split(separator: ";", omittingEmptySubsequences: false).first ?? ""
-            guard let size = Int(field.trimmingCharacters(in: .whitespaces), radix: 16), size >= 0 else {
+            let hex = field.trimmingCharacters(in: .whitespaces)
+            guard !hex.isEmpty, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                let size = Int(hex, radix: 16), size >= 0
+            else {
                 throw Failure.network("IncompleteRead")
             }
             if size == 0 { break }
+            if size > maxResponseBytes || response.body.count > maxResponseBytes - size {
+                throw Failure.network("response too large")
+            }
             response.body.append(try take(count: size))
-            _ = try line()
+            guard try line().isEmpty else {
+                throw Failure.network("IncompleteRead")
+            }
         }
-    } else if let length = response.header("Content-Length").first.flatMap({ Int($0) }), length >= 0 {
+    } else if !contentLengths.isEmpty {
+        let parsed = contentLengths.flatMap { $0.split(separator: ",", omittingEmptySubsequences: false) }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let first = parsed.first, !first.isEmpty,
+            parsed.allSatisfy({ $0 == first && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }),
+            let length = Int(first)
+        else {
+            throw Failure.network("ambiguous framing")
+        }
+        if length > maxResponseBytes {
+            throw Failure.network("response too large")
+        }
         response.body = try take(count: length)
     } else {
         while !closed { try fill() }
@@ -349,7 +384,13 @@ final class Session {
         _ url: String, data: Fields? = nil, referer: String? = nil, scripted: Bool = false
     ) throws -> Response {
         let target = Address(url)
-        guard target.scheme == "http", data == nil || inPortal(url) else { throw Failure.unrecognized }
+        let path = (target.path.isEmpty ? "/" : target.path) + (target.query.isEmpty ? "" : "?\(target.query)")
+        guard target.scheme == "http", !target.host.isEmpty,
+            !hasControl(target.host), !target.host.contains(" "),
+            !hasControl(path), !path.contains(" "),
+            referer.map({ !hasControl($0) }) ?? true,
+            data == nil || inPortal(url)
+        else { throw Failure.unrecognized }
         let onPortal = target.host.lowercased() == portalHost
         var headers: Fields = [
             ("User-Agent", userAgent),
@@ -372,7 +413,6 @@ final class Session {
             headers.append(("Accept", "*/*"))
         }
         let method = data == nil ? "GET" : "POST"
-        let path = (target.path.isEmpty ? "/" : target.path) + (target.query.isEmpty ? "" : "?\(target.query)")
         let body = data.map(urlencode)
         var lines = [
             "\(method) \(path) HTTP/1.1",
@@ -392,12 +432,16 @@ final class Session {
             for line in response.header("Set-Cookie") {
                 let pair = line.split(separator: ";", omittingEmptySubsequences: false)[0]
                 let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                assign(
-                    &cookies, parts[0].trimmingCharacters(in: .whitespaces),
-                    parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespaces) : "")
+                let key = parts[0].trimmingCharacters(in: .whitespaces)
+                let value = parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+                if !key.isEmpty && !hasControl(key) && !hasControl(value) {
+                    assign(&cookies, key, value)
+                }
             }
             for pair in groups(#"document\.cookie\s*=\s*"([^=;"]+)=([^;"]*)"#, response.text) {
-                assign(&cookies, pair[0], pair[1])
+                if !hasControl(pair[0]) && !hasControl(pair[1]) {
+                    assign(&cookies, pair[0], pair[1])
+                }
             }
         }
         count += 1
@@ -478,7 +522,7 @@ func hiddenForm(_ text: String) -> (action: String, fields: Fields)? {
 }
 
 func consentFields(_ text: String) throws -> Fields {
-    guard let block = groups(#"data:\s*\{(.*?)\}\s*,\s*url:"#, text, .dotMatchesLineSeparators).first else {
+    guard let block = groups(#"data:\s*\{([^{}]*)\}\s*,\s*url:"#, text).first else {
         throw Failure.unrecognized
     }
     var fields: Fields = []
