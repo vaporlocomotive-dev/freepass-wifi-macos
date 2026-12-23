@@ -36,6 +36,7 @@ func feed(_ bytes: Data) throws -> Int32 {
             let sent = bytes.withUnsafeBytes {
                 Darwin.send(fds[1], $0.baseAddress! + offset, bytes.count - offset, 0)
             }
+            if sent < 0 && errno == EINTR { continue }
             if sent <= 0 { break }
             offset += sent
         }
@@ -200,6 +201,101 @@ do {
     checkEqual(reply.text, "abcde", "receive decodes valid chunked response")
 }
 
+for badTE in ["xchunked", "gzip, chunked", "chunked, gzip", "chunked, chunked"] {
+    do {
+        _ = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: \(badTE)\r\n\r\n0\r\n\r\n")
+        failed += 1
+        print("FAIL: invalid Transfer-Encoding was accepted: \(badTE)")
+    } catch let Failure.network(reason) where reason == "ambiguous framing" {
+        passed += 1
+    } catch {
+        failed += 1
+        print("FAIL: invalid Transfer-Encoding (\(badTE)) threw \(error)")
+    }
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\nhello")
+    failed += 1
+    print("FAIL: whitespace in header name was accepted")
+} catch let Failure.network(reason) where reason == "BadHeader" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: whitespace in header name threw \(error)")
+}
+
+do {
+    let start = ProcessInfo.processInfo.systemUptime
+    let manyChunks = String(repeating: "1\r\na\r\n", count: 100_000)
+    let reply = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\(manyChunks)0\r\n\r\n")
+    let elapsed = ProcessInfo.processInfo.systemUptime - start
+    checkEqual(reply.body.count, 100_000, "receive decodes 100k 1-byte chunks")
+    check(elapsed < 1.0, "receive handles 100k 1-byte chunks linearly (\(elapsed)s)")
+}
+
+do {
+    let reply = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=1\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n")
+    checkEqual(reply.text, "abc", "receive handles chunk extension and trailer")
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n")
+    failed += 1
+    print("FAIL: truncated chunked final CRLF was accepted")
+} catch let Failure.network(reason) where reason == "IncompleteRead" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: truncated chunked final CRLF threw \(error)")
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nX-Bad: a\rb\r\nContent-Length: 0\r\n\r\n")
+    failed += 1
+    print("FAIL: embedded bare CR in header was accepted")
+} catch let Failure.network(reason) where reason == "ambiguous framing" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: embedded bare CR threw \(error)")
+}
+
+do {
+    _ = try receiveFeed("HTTP/9.9 200 OK\r\nContent-Length: 0\r\n\r\n")
+    failed += 1
+    print("FAIL: invalid HTTP version was accepted")
+} catch let Failure.network(reason) where reason == "BadStatusLine" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: invalid HTTP version threw \(error)")
+}
+
+// MARK: Cookie sanitization
+
+do {
+    var cookies: Fields = []
+    var resp = Response()
+    resp.headers = [
+        ("Set-Cookie", "PHPSESSID=abc123; Path=/; HttpOnly"),
+        ("Set-Cookie", "bad name=1"),
+        ("Set-Cookie", "evil=1\r\nX-Injected: 2"),
+        ("Set-Cookie", "c1=a\u{0085}b"),
+    ]
+    resp.body = Data("""
+        document.cookie="mac=11:22";
+        document.cookie="bad=ok\r\nX: 1";
+        """.utf8)
+    storeCookies(&cookies, from: resp)
+    checkEqual(lookup(cookies, "PHPSESSID"), "abc123", "storeCookies keeps valid Set-Cookie")
+    checkEqual(lookup(cookies, "mac"), "11:22", "storeCookies keeps valid document.cookie")
+    check(lookup(cookies, "bad name") == nil, "storeCookies rejects space in cookie name")
+    check(lookup(cookies, "evil") == nil, "storeCookies rejects CRLF in Set-Cookie")
+    check(lookup(cookies, "c1") == nil, "storeCookies rejects C1 control in cookie value")
+    check(lookup(cookies, "bad") == nil, "storeCookies rejects CRLF in document.cookie")
+}
+
 // MARK: Form parsing
 
 do {
@@ -260,6 +356,15 @@ do {
     }
     let elapsed = ProcessInfo.processInfo.systemUptime - start
     check(elapsed < 1.0, "consentFields rejects adversarial input quickly (\(elapsed)s)")
+
+    let embeddedQuote = "data: { 'firstflag': 'a' + 'b' }, url: 'auth_issue.php'"
+    do {
+        _ = try consentFields(embeddedQuote)
+        failed += 1
+        print("FAIL: embedded quote expression in consentFields was accepted")
+    } catch Failure.unrecognized {
+        passed += 1
+    }
 }
 
 // MARK: Request header injection guard
@@ -304,6 +409,10 @@ check(
         && masked("http://first.wifi.olleh.com/starbucks/x?id=abc&MAC=aa:bb&ssid=KT").contains("MAC=<masked>"),
     "masked hides secret keys case-insensitively")
 check(
+    masked("http://first.wifi.olleh.com/starbucks/x?%49%44=abc&%6d%61%63=aa:bb&ssid=KT").contains("%49%44=<masked>")
+        && masked("http://first.wifi.olleh.com/starbucks/x?%49%44=abc&%6d%61%63=aa:bb&ssid=KT").contains("%6d%61%63=<masked>"),
+    "masked hides percent-encoded secret keys")
+check(
     masked("http://first.wifi.olleh.com/starbucks/x?ID=abc&ssid=KT").contains("ssid=KT"),
     "masked keeps other keys")
 
@@ -313,10 +422,30 @@ check(inPortal("http://first.wifi.olleh.com/starbucks/auth_issue.php"), "inPorta
 check(!inPortal("http://first.wifi.olleh.com/other/"), "inPortal rejects another path")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/../other/"), "inPortal rejects dot-dot path traversal")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/%2e%2e/other/"), "inPortal rejects percent-encoded traversal")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/..%2fother/"), "inPortal rejects percent-encoded slash traversal")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/%2e%2e%2fother/"), "inPortal rejects fully percent-encoded traversal")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/%2e%2e%5cother/"), "inPortal rejects percent-encoded backslash traversal")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/%252e%252e/other/"), "inPortal rejects double-encoded traversal")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/%zz"), "inPortal rejects invalid percent encoding")
 check(!inPortal("http://first.wifi.olleh.com/starbucks\\evil"), "inPortal rejects backslash")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/x\r\nY: 1"), "inPortal rejects control characters")
 check(!inPortal("https://first.wifi.olleh.com/starbucks/"), "inPortal rejects https")
 check(!inPortal("http://first.wifi.olleh.com.evil.test/starbucks/"), "inPortal rejects a suffix host")
+
+// MARK: Address & join & urlencode
+
+checkEqual(
+    join("http://first.wifi.olleh.com/webauth/redirection.php?a=1", "/starbucks/index_kr.html"),
+    "http://first.wifi.olleh.com/starbucks/index_kr.html",
+    "join resolves root-relative path")
+checkEqual(
+    join("http://first.wifi.olleh.com/starbucks/index_kr.html", "auth_issue.php"),
+    "http://first.wifi.olleh.com/starbucks/auth_issue.php",
+    "join resolves sibling path")
+checkEqual(
+    urlencode([("a", "hello world"), ("b", "1&2=3")]),
+    "a=hello+world&b=1%262%3D3",
+    "urlencode matches form encoding")
 
 if failed > 0 {
     print("failed \(failed) of \(passed + failed) checks")

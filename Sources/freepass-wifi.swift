@@ -137,7 +137,7 @@ func join(_ base: String, _ reference: String) -> String {
 }
 
 func hasControl(_ text: String) -> Bool {
-    text.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    text.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || (0x80...0x9F).contains($0.value) }
 }
 
 func inPortal(_ url: String) -> Bool {
@@ -146,16 +146,24 @@ func inPortal(_ url: String) -> Bool {
         target.path.hasPrefix(portalPath), !hasControl(target.path), !hasControl(target.query),
         !target.path.contains("\\")
     else { return false }
-    return !target.path.split(separator: "/").contains {
-        $0 == ".." || $0.removingPercentEncoding == ".."
+    var decoded = target.path
+    for _ in 0..<3 {
+        guard let next = decoded.removingPercentEncoding else { return false }
+        if next.contains("\\") || next.split(separator: "/").contains("..") {
+            return false
+        }
+        if next == decoded { break }
+        decoded = next
     }
+    return true
 }
 
 func masked(_ url: String) -> String {
     var target = Address(url)
     target.query = target.query.split(separator: "&").map { pair in
         let parts = pair.split(separator: "=", maxSplits: 1)
-        return parts.count == 2 && secretKeys.contains(parts[0].lowercased()) ? "\(parts[0])=<masked>" : String(pair)
+        let key = (parts.first.flatMap { String($0).removingPercentEncoding } ?? String(parts.first ?? "")).lowercased()
+        return parts.count == 2 && secretKeys.contains(key) ? "\(parts[0])=<masked>" : String(pair)
     }.joined(separator: "&")
     return target.string
 }
@@ -176,14 +184,17 @@ func resolve(_ host: String) throws -> in_addr {
         hints.ai_socktype = SOCK_STREAM
         var found: UnsafeMutablePointer<addrinfo>?
         let status = getaddrinfo(host, nil, &hints, &found)
-        if status == 0, let address = found?.pointee.ai_addr {
-            box.result = .success(
-                address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr })
-        } else {
-            box.result = .failure(.network(String(cString: gai_strerror(status))))
-        }
-        if let found {
+        if status == 0, let found {
+            if let address = found.pointee.ai_addr {
+                box.result = .success(
+                    address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr })
+            } else {
+                box.result = .failure(.network("no address for \(host)"))
+            }
             freeaddrinfo(found)
+        } else {
+            box.result = .failure(
+                status == EAI_SYSTEM ? systemFailure() : .network(String(cString: gai_strerror(status))))
         }
         done.signal()
     }
@@ -212,7 +223,7 @@ func connectBound(_ host: String, _ ifindex: UInt32) throws -> Int32 {
             setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
         else { throw systemFailure() }
         let flags = fcntl(socket, F_GETFL)
-        _ = fcntl(socket, F_SETFL, flags | O_NONBLOCK)
+        guard flags >= 0, fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0 else { throw systemFailure() }
         let connected = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(socket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -220,15 +231,22 @@ func connectBound(_ host: String, _ ifindex: UInt32) throws -> Int32 {
         }
         if connected != 0 {
             guard errno == EINPROGRESS else { throw systemFailure() }
-            var pending = pollfd(fd: socket, events: Int16(POLLOUT), revents: 0)
-            let ready = poll(&pending, 1, Int32(httpTimeout * 1000))
-            guard ready > 0 else { throw ready == 0 ? Failure.network("timed out") : systemFailure() }
+            let deadline = now() + Double(httpTimeout)
+            while true {
+                let remaining = Int32(ceil((deadline - now()) * 1000))
+                guard remaining > 0 else { throw Failure.network("timed out") }
+                var pending = pollfd(fd: socket, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&pending, 1, remaining)
+                if ready < 0 && errno == EINTR { continue }
+                guard ready > 0 else { throw ready == 0 ? Failure.network("timed out") : systemFailure() }
+                break
+            }
             var error: Int32 = 0
             var length = socklen_t(MemoryLayout<Int32>.size)
-            getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &length)
+            guard getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &length) == 0 else { throw systemFailure() }
             guard error == 0 else { throw systemFailure(error) }
         }
-        _ = fcntl(socket, F_SETFL, flags)
+        guard fcntl(socket, F_SETFL, flags) == 0 else { throw systemFailure() }
         return socket
     } catch {
         close(socket)
@@ -260,11 +278,26 @@ struct Response {
 
 func receive(_ socket: Int32) throws -> Response {
     var buffer = Data()
+    var offset = 0
     var totalBytes = 0
     var closed = false
     var response = Response()
+    let deadline = now() + Double(httpTimeout)
+
+    func compact() {
+        if offset == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            offset = 0
+        } else if offset >= 65536 {
+            buffer.removeSubrange(..<offset)
+            offset = 0
+        }
+    }
 
     func fill() throws {
+        if now() >= deadline {
+            throw Failure.network("timed out")
+        }
         var chunk = [UInt8](repeating: 0, count: 65536)
         var count = 0
         repeat {
@@ -283,10 +316,11 @@ func receive(_ socket: Int32) throws -> Response {
 
     func take(through marker: Data) throws -> Data {
         while true {
-            if let range = buffer.range(of: marker) {
-                let taken = buffer[..<range.lowerBound]
-                buffer = Data(buffer[range.upperBound...])
-                return Data(taken)
+            if let range = buffer.range(of: marker, in: offset..<buffer.count) {
+                let taken = Data(buffer[offset..<range.lowerBound])
+                offset = range.upperBound
+                compact()
+                return taken
             }
             if closed { throw Failure.network("IncompleteRead") }
             try fill()
@@ -294,13 +328,14 @@ func receive(_ socket: Int32) throws -> Response {
     }
 
     func take(count: Int) throws -> Data {
-        while buffer.count < count {
+        while buffer.count - offset < count {
             if closed { throw Failure.network("IncompleteRead") }
             try fill()
         }
-        let taken = buffer.prefix(count)
-        buffer = Data(buffer.dropFirst(count))
-        return Data(taken)
+        let taken = Data(buffer[offset..<(offset + count)])
+        offset += count
+        compact()
+        return taken
     }
 
     func line() throws -> String {
@@ -308,11 +343,20 @@ func receive(_ socket: Int32) throws -> Response {
         if raw.last == UInt8(ascii: "\r") {
             raw.removeLast()
         }
+        if raw.contains(UInt8(ascii: "\r")) {
+            throw Failure.network("ambiguous framing")
+        }
         return String(decoding: raw, as: UTF8.self)
     }
 
     let statusLine = try line().split(separator: " ", maxSplits: 2)
-    guard statusLine.count >= 2, statusLine[0].hasPrefix("HTTP/"), let status = Int(statusLine[1]) else {
+    guard statusLine.count >= 2,
+        statusLine[0] == "HTTP/1.1" || statusLine[0] == "HTTP/1.0",
+        statusLine[1].count == 3,
+        statusLine[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+        let status = Int(statusLine[1]),
+        (100...599).contains(status)
+    else {
         throw Failure.network("BadStatusLine")
     }
     response.status = status
@@ -320,8 +364,12 @@ func receive(_ socket: Int32) throws -> Response {
         let header = try line()
         if header.isEmpty { break }
         guard let colon = header.firstIndex(of: ":") else { continue }
+        let name = String(header[..<colon])
+        guard !name.isEmpty, !name.contains(where: { $0.isWhitespace }) else {
+            throw Failure.network("BadHeader")
+        }
         response.headers.append(
-            (String(header[..<colon]), header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)))
+            (name, header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)))
     }
     let transferEncodings = response.header("Transfer-Encoding")
     let contentLengths = response.header("Content-Length")
@@ -329,7 +377,10 @@ func receive(_ socket: Int32) throws -> Response {
         throw Failure.network("ambiguous framing")
     }
     if !transferEncodings.isEmpty {
-        guard transferEncodings.contains(where: { $0.lowercased().contains("chunked") }) else {
+        let codings = transferEncodings
+            .flatMap { $0.split(separator: ",", omittingEmptySubsequences: false) }
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        guard codings == ["chunked"] else {
             throw Failure.network("ambiguous framing")
         }
         while true {
@@ -340,7 +391,10 @@ func receive(_ socket: Int32) throws -> Response {
             else {
                 throw Failure.network("IncompleteRead")
             }
-            if size == 0 { break }
+            if size == 0 {
+                while !(try line()).isEmpty {}
+                break
+            }
             if size > maxResponseBytes || response.body.count > maxResponseBytes - size {
                 throw Failure.network("response too large")
             }
@@ -364,9 +418,35 @@ func receive(_ socket: Int32) throws -> Response {
         response.body = try take(count: length)
     } else {
         while !closed { try fill() }
-        response.body = buffer
+        response.body = Data(buffer[offset...])
     }
     return response
+}
+
+func validCookieName(_ name: String) -> Bool {
+    !name.isEmpty && !name.unicodeScalars.contains {
+        $0.value <= 0x20 || $0.value >= 0x7F || $0 == ";" || $0 == "="
+    }
+}
+
+func storeCookies(_ cookies: inout Fields, from response: Response) {
+    func set(_ key: String, _ value: String) {
+        guard validCookieName(key), !hasControl(value), !value.contains(";") else { return }
+        if cookies.count >= 64 && lookup(cookies, key) == nil { return }
+        let total = cookies.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count }
+        if total + key.utf8.count + value.utf8.count > 16384 { return }
+        assign(&cookies, key, value)
+    }
+    for line in response.header("Set-Cookie") {
+        let pair = line.split(separator: ";", omittingEmptySubsequences: false)[0]
+        let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        let key = parts[0].trimmingCharacters(in: .whitespaces)
+        let value = parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+        set(key, value)
+    }
+    for pair in groups(#"document\.cookie\s*=\s*"([^=;"]+)=([^;"]*)"#, response.text) {
+        set(pair[0].trimmingCharacters(in: .whitespaces), pair[1].trimmingCharacters(in: .whitespaces))
+    }
 }
 
 final class Session {
@@ -429,20 +509,7 @@ final class Session {
         try sendAll(socket, Data(message.utf8))
         let response = try receive(socket)
         if onPortal {
-            for line in response.header("Set-Cookie") {
-                let pair = line.split(separator: ";", omittingEmptySubsequences: false)[0]
-                let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                let key = parts[0].trimmingCharacters(in: .whitespaces)
-                let value = parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
-                if !key.isEmpty && !hasControl(key) && !hasControl(value) {
-                    assign(&cookies, key, value)
-                }
-            }
-            for pair in groups(#"document\.cookie\s*=\s*"([^=;"]+)=([^;"]*)"#, response.text) {
-                if !hasControl(pair[0]) && !hasControl(pair[1]) {
-                    assign(&cookies, pair[0], pair[1])
-                }
-            }
+            storeCookies(&cookies, from: response)
         }
         count += 1
         trace(
@@ -530,7 +597,9 @@ func consentFields(_ text: String) throws -> Fields {
         let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
         if value == "device" {
             assign(&fields, pair[0], "pc")
-        } else if value.count > 1, let quote = value.first, value.last == quote, "\"'".contains(quote) {
+        } else if value.count > 1, let quote = value.first, value.last == quote, "\"'".contains(quote),
+            !value.dropFirst().dropLast().contains(quote)
+        {
             assign(&fields, pair[0], String(value.dropFirst().dropLast()))
         } else {
             throw Failure.unrecognized
@@ -558,7 +627,7 @@ func authenticate(_ session: Session, _ entry: String) throws -> Outcome {
     let page = join(branch, form.action)
     let consent = try consentFields(try session.request(page, data: form.fields, referer: branch).text)
     guard lookup(consent, "firstflag") == "starbucks" else { throw Failure.unrecognized }
-    if (lookup(consent, "ssid") ?? "").contains("secure") && (lookup(consent, "secure_id") ?? "").isEmpty {
+    if (lookup(consent, "ssid") ?? "").lowercased().contains("secure") && (lookup(consent, "secure_id") ?? "").isEmpty {
         throw Failure.unrecognized
     }
     let sent = Outcome(ok: true, text: "authorized")
