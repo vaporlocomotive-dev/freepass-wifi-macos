@@ -447,6 +447,39 @@ checkEqual(
     "a=hello+world&b=1%262%3D3",
     "urlencode matches form encoding")
 
+// MARK: Bodyless framing & cookie overwrite near cap
+
+do {
+    for (label, raw, expectedStatus) in [
+        ("204 No Content", "HTTP/1.1 204 No Content\r\n\r\n", 204),
+        ("304 Not Modified", "HTTP/1.1 304 Not Modified\r\n\r\n", 304),
+        ("302 keep-alive redirect", "HTTP/1.1 302 Found\r\nLocation: http://first.wifi.olleh.com/starbucks/\r\n\r\n", 302),
+    ] {
+        var fds: [Int32] = [0, 0]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
+            fatalError("socketpair failed: \(errno)")
+        }
+        defer {
+            close(fds[0])
+            close(fds[1])
+        }
+        let bytes = Data(raw.utf8)
+        _ = bytes.withUnsafeBytes { Darwin.send(fds[1], $0.baseAddress!, bytes.count, 0) }
+        // Deliberately keep fds[1] open to verify receive() returns without waiting for EOF.
+        let reply = try receive(fds[0])
+        checkEqual(reply.status, expectedStatus, "receive returns immediately for \(label)")
+        check(reply.body.isEmpty, "receive returns empty body for \(label)")
+    }
+}
+
+do {
+    var jar: Fields = [("session", String(repeating: "a", count: 10_000))]
+    let update = Response(status: 200, headers: [("Set-Cookie", "session=" + String(repeating: "b", count: 10_000))], body: Data())
+    storeCookies(&jar, from: update)
+    checkEqual(lookup(jar, "session")?.count, 10_000, "storeCookies allows overwriting existing cookie near 16KiB cap")
+    check(lookup(jar, "session")?.hasPrefix("bbbb") == true, "storeCookies replaces value on overwrite")
+}
+
 if failed > 0 {
     print("failed \(failed) of \(passed + failed) checks")
     exit(1)

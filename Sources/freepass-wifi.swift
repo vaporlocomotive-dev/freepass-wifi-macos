@@ -230,7 +230,7 @@ func connectBound(_ host: String, _ ifindex: UInt32) throws -> Int32 {
             }
         }
         if connected != 0 {
-            guard errno == EINPROGRESS else { throw systemFailure() }
+            guard errno == EINPROGRESS || errno == EINTR else { throw systemFailure() }
             let deadline = now() + Double(httpTimeout)
             while true {
                 let remaining = Int32(ceil((deadline - now()) * 1000))
@@ -371,10 +371,19 @@ func receive(_ socket: Int32) throws -> Response {
         response.headers.append(
             (name, header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)))
     }
+    if (100...199).contains(response.status) || response.status == 204 || response.status == 304 {
+        return response
+    }
     let transferEncodings = response.header("Transfer-Encoding")
     let contentLengths = response.header("Content-Length")
     if !transferEncodings.isEmpty && !contentLengths.isEmpty {
         throw Failure.network("ambiguous framing")
+    }
+    if (300...399).contains(response.status),
+        transferEncodings.isEmpty, contentLengths.isEmpty,
+        !response.header("Location").isEmpty
+    {
+        return response
     }
     if !transferEncodings.isEmpty {
         let codings = transferEncodings
@@ -432,8 +441,10 @@ func validCookieName(_ name: String) -> Bool {
 func storeCookies(_ cookies: inout Fields, from response: Response) {
     func set(_ key: String, _ value: String) {
         guard validCookieName(key), !hasControl(value), !value.contains(";") else { return }
-        if cookies.count >= 64 && lookup(cookies, key) == nil { return }
-        let total = cookies.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count }
+        let existing = lookup(cookies, key)
+        if cookies.count >= 64 && existing == nil { return }
+        let previous = existing.map { key.utf8.count + $0.utf8.count } ?? 0
+        let total = cookies.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count } - previous
         if total + key.utf8.count + value.utf8.count > 16384 { return }
         assign(&cookies, key, value)
     }
@@ -708,7 +719,7 @@ func handle(_ interface: String, _ claimed: () -> Bool) -> Bool {
         } catch Failure.network(let reason) {
             trace.append("failed: \(reason)")
             outcome = Outcome(ok: false, text: "network unreachable")
-            if now() - started < retryWindow {
+            if claimed() && now() - started < retryWindow {
                 Thread.sleep(forTimeInterval: 1)
                 continue
             }
