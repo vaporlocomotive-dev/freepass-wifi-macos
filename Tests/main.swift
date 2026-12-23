@@ -426,6 +426,8 @@ check(!inPortal("http://first.wifi.olleh.com/starbucks/..%2fother/"), "inPortal 
 check(!inPortal("http://first.wifi.olleh.com/starbucks/%2e%2e%2fother/"), "inPortal rejects fully percent-encoded traversal")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/%2e%2e%5cother/"), "inPortal rejects percent-encoded backslash traversal")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/%252e%252e/other/"), "inPortal rejects double-encoded traversal")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/%2525252e%2525252e/other/"), "inPortal rejects deeply percent-encoded traversal")
+check(!inPortal("http://first.wifi.olleh.com/starbucks/x%0d%0aY"), "inPortal rejects percent-encoded control characters")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/%zz"), "inPortal rejects invalid percent encoding")
 check(!inPortal("http://first.wifi.olleh.com/starbucks\\evil"), "inPortal rejects backslash")
 check(!inPortal("http://first.wifi.olleh.com/starbucks/x\r\nY: 1"), "inPortal rejects control characters")
@@ -478,6 +480,17 @@ do {
     storeCookies(&jar, from: update)
     checkEqual(lookup(jar, "session")?.count, 10_000, "storeCookies allows overwriting existing cookie near 16KiB cap")
     check(lookup(jar, "session")?.hasPrefix("bbbb") == true, "storeCookies replaces value on overwrite")
+}
+
+do {
+    _ = try receiveFeed("HTTP/1.1 200 OK\r\nX-\u{0001}Bad: 1\r\nContent-Length: 0\r\n\r\n")
+    failed += 1
+    print("FAIL: control character in header name was accepted")
+} catch let Failure.network(reason) where reason == "BadHeader" {
+    passed += 1
+} catch {
+    failed += 1
+    print("FAIL: control character in header name threw \(error)")
 }
 
 if failed > 0 {

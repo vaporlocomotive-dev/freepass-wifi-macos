@@ -147,9 +147,9 @@ func inPortal(_ url: String) -> Bool {
         !target.path.contains("\\")
     else { return false }
     var decoded = target.path
-    for _ in 0..<3 {
+    while true {
         guard let next = decoded.removingPercentEncoding else { return false }
-        if next.contains("\\") || next.split(separator: "/").contains("..") {
+        if hasControl(next) || next.contains("\\") || next.split(separator: "/").contains("..") {
             return false
         }
         if next == decoded { break }
@@ -233,8 +233,9 @@ func connectBound(_ host: String, _ ifindex: UInt32) throws -> Int32 {
             guard errno == EINPROGRESS || errno == EINTR else { throw systemFailure() }
             let deadline = now() + Double(httpTimeout)
             while true {
-                let remaining = Int32(ceil((deadline - now()) * 1000))
-                guard remaining > 0 else { throw Failure.network("timed out") }
+                let ms = (deadline - now()) * 1000
+                guard ms > 0 else { throw Failure.network("timed out") }
+                let remaining = Int32(ceil(ms))
                 var pending = pollfd(fd: socket, events: Int16(POLLOUT), revents: 0)
                 let ready = poll(&pending, 1, remaining)
                 if ready < 0 && errno == EINTR { continue }
@@ -365,7 +366,7 @@ func receive(_ socket: Int32) throws -> Response {
         if header.isEmpty { break }
         guard let colon = header.firstIndex(of: ":") else { continue }
         let name = String(header[..<colon])
-        guard !name.isEmpty, !name.contains(where: { $0.isWhitespace }) else {
+        guard !name.isEmpty, !name.contains(where: { $0.isWhitespace }), !hasControl(name) else {
             throw Failure.network("BadHeader")
         }
         response.headers.append(
