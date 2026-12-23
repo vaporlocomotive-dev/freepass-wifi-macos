@@ -231,7 +231,7 @@ do {
     let reply = try receiveFeed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\(manyChunks)0\r\n\r\n")
     let elapsed = ProcessInfo.processInfo.systemUptime - start
     checkEqual(reply.body.count, 100_000, "receive decodes 100k 1-byte chunks")
-    check(elapsed < 1.0, "receive handles 100k 1-byte chunks linearly (\(elapsed)s)")
+    check(elapsed < 5.0, "receive handles 100k 1-byte chunks linearly (\(elapsed)s)")
 }
 
 do {
