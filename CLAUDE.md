@@ -23,7 +23,7 @@ Do not run `freepass-wifi on` or `off` while developing: they restart or stop th
 
 ## Release
 
-Rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z`, add an empty `## Unreleased` above it, and commit. Then tag `vX.Y.Z` on main and push the tag. `.github/workflows/release.yml` stops before touching the tap when that section is missing or empty, uses it as the release notes, points the formula's `url` and `sha256` in `freepass-wifi/freepass-wifi` at this repo's tag, builds bottles on macOS 15 (arm64 and Intel), attaches them to this repo's GitHub release, and commits the `bottle do` block to the tap's main. It writes to the tap with the organization's GitHub App: variable `TAP_APP_CLIENT_ID` and secret `TAP_APP_PRIVATE_KEY` here. To bottle an existing tag, run the workflow by hand with that tag.
+Rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z`, add an empty `## Unreleased` above it, and commit. Then tag `vX.Y.Z` on main and push the tag. `.github/workflows/release.yml` checks that the section exists and is not blank and computes the tag archive `url` and `sha256` without touching the tap, builds bottles against a locally patched formula on macOS 15 (arm64 and Intel), merges the bottle block locally, creates or updates this repo's GitHub release with those bottles, and then commits `url`, `sha256`, and the `bottle do` block to the tap's `main` together. It writes to the tap with the organization's GitHub App: variable `TAP_APP_CLIENT_ID` and secret `TAP_APP_PRIVATE_KEY` here. To bottle an existing tag, run the workflow by hand with that tag.
 
 ## Rules
 

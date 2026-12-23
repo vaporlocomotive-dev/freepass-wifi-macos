@@ -10,7 +10,11 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   TAG: ${{ inputs.tag || github.ref_name }}
@@ -22,48 +26,31 @@ jobs:
   formula:
     runs-on: ubuntu-latest
     outputs:
-      commit: ${{ steps.push.outputs.commit }}
+      url: ${{ steps.meta.outputs.url }}
+      sha256: ${{ steps.meta.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
+          persist-credentials: false
       - name: notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]] || { echo "invalid tag: $TAG" >&2; exit 1; }
           awk -v head="## ${TAG#v}" '/^## / { on = ($0 == head); next } on' CHANGELOG.md | sed '/./,$!d' > notes.md
-          gh release view "$TAG" >/dev/null 2>&1 || grep -q . notes.md
+          gh release view "$TAG" >/dev/null 2>&1 || grep -q '[^[:space:]]' notes.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: notes
           path: notes.md
-      - id: token
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        with:
-          client-id: ${{ vars.TAP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
-          owner: freepass-wifi
-          repositories: freepass-wifi
-          permission-contents: write
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ env.TAP }}
-          ref: main
-          token: ${{ steps.token.outputs.token }}
-          path: tap
-      - id: push
-        working-directory: tap
+      - id: meta
         run: |
           url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
           sha=$(curl -fsSL "$url" | sha256sum | cut -d' ' -f1)
-          sed -i -E "s|^  url \".*\"|  url \"${url}\"|; s|^  sha256 \".*\"|  sha256 \"${sha}\"|" Formula/freepass-wifi.rb
-          if ! git diff --quiet; then
-            git config user.name github-actions
-            git config user.email github-actions@users.noreply.github.com
-            git commit -am "Point the formula at freepass-wifi-macos ${TAG}"
-            git push origin HEAD:main
-          fi
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "invalid sha256: $sha" >&2; exit 1; }
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${sha}" >> "$GITHUB_OUTPUT"
 
   bottle:
     needs: formula
@@ -75,25 +62,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.TAP }}
-          ref: ${{ needs.formula.outputs.commit }}
+          ref: main
+          persist-credentials: false
+      - env:
+          URL: ${{ needs.formula.outputs.url }}
+          SHA: ${{ needs.formula.outputs.sha256 }}
+        run: |
+          ruby -e '
+            path = "Formula/freepass-wifi.rb"
+            s = File.read(path)
+            s.sub!(/^(  url )(["'\'']).*?\2/) { "#{$1}#{ENV.fetch("URL").dump}" } || abort("url not found")
+            s.sub!(/^(  sha256 )(["'\'']).*?\2/) { "#{$1}#{ENV.fetch("SHA").dump}" } || abort("sha256 not found")
+            File.write(path, s)
+          '
       - run: |
           taps="$(brew --repository)/Library/Taps/freepass-wifi"
           mkdir -p "$taps"
           ln -s "$GITHUB_WORKSPACE" "$taps/homebrew-freepass-wifi"
+          git remote set-head origin main
           brew install --build-bottle "$TAP/freepass-wifi"
           brew bottle --json --root-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" "$TAP/freepass-wifi"
           jq -r '.[].bottle.tags[] | "\(.local_filename) \(.filename)"' *.bottle.json |
-            while read -r local name; do mv "$local" "$name"; done
+            while IFS=' ' read -r local name; do mv "$local" "$name"; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bottle-${{ matrix.os }}
           path: |
-            *.bottle.tar.gz
+            *.bottle*.tar.gz
             *.bottle.json
 
   publish:
     needs: [formula, bottle]
     runs-on: macos-15
+    permissions:
+      contents: write
     steps:
       - id: token
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
@@ -116,15 +118,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BOTTLES: ${{ runner.temp }}/bottles
+          URL: ${{ needs.formula.outputs.url }}
+          SHA: ${{ needs.formula.outputs.sha256 }}
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$BOTTLES/notes.md"
-          gh release upload "$TAG" "$BOTTLES"/*.bottle.tar.gz --clobber
+          ruby -e '
+            path = "Formula/freepass-wifi.rb"
+            s = File.read(path)
+            s.sub!(/^(  url )(["'\'']).*?\2/) { "#{$1}#{ENV.fetch("URL").dump}" } || abort("url not found")
+            s.sub!(/^(  sha256 )(["'\'']).*?\2/) { "#{$1}#{ENV.fetch("SHA").dump}" } || abort("sha256 not found")
+            File.write(path, s)
+          '
           taps="$(brew --repository)/Library/Taps/freepass-wifi"
           mkdir -p "$taps"
           ln -s "$GITHUB_WORKSPACE" "$taps/homebrew-freepass-wifi"
+          git remote set-head origin main
           brew trust --formula "$TAP/freepass-wifi"
           brew bottle --merge --write --no-commit "$BOTTLES"/*.bottle.json
-          git config user.name github-actions
-          git config user.email github-actions@users.noreply.github.com
-          git commit -am "Add freepass-wifi-macos ${TAG} bottles"
-          git push origin HEAD:main
+          if ! git diff --quiet; then
+            gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$BOTTLES/notes.md"
+            gh release upload "$TAG" "$BOTTLES"/*.bottle*.tar.gz --clobber
+            git config user.name github-actions
+            git config user.email github-actions@users.noreply.github.com
+            git commit -am "Update freepass-wifi-macos to ${TAG}"
+            git push origin HEAD:main
+          fi
