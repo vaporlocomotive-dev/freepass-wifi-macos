@@ -259,8 +259,11 @@ func sendAll(_ socket: Int32, _ data: Data) throws {
     var offset = 0
     while offset < data.count {
         let sent = data.withUnsafeBytes { Darwin.send(socket, $0.baseAddress! + offset, data.count - offset, 0) }
-        if sent < 0 && errno == EINTR { continue }
-        guard sent > 0 else { throw systemFailure() }
+        if sent < 0 {
+            if errno == EINTR { continue }
+            throw systemFailure()
+        }
+        guard sent > 0 else { throw Failure.network("connection closed") }
         offset += sent
     }
 }
