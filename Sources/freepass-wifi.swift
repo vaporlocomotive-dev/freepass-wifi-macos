@@ -175,7 +175,22 @@ func systemFailure(_ code: Int32 = errno) -> Failure {
 }
 
 func resolve(_ host: String) throws -> in_addr {
-    final class Box { var result: Result<in_addr, Failure>? }
+    final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<in_addr, Failure>?
+
+        func store(_ value: Result<in_addr, Failure>) {
+            lock.lock()
+            result = value
+            lock.unlock()
+        }
+
+        func load() -> Result<in_addr, Failure>? {
+            lock.lock()
+            defer { lock.unlock() }
+            return result
+        }
+    }
     let box = Box()
     let done = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
@@ -186,19 +201,19 @@ func resolve(_ host: String) throws -> in_addr {
         let status = getaddrinfo(host, nil, &hints, &found)
         if status == 0, let found {
             if let address = found.pointee.ai_addr {
-                box.result = .success(
-                    address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr })
+                box.store(.success(
+                    address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }))
             } else {
-                box.result = .failure(.network("no address for \(host)"))
+                box.store(.failure(.network("no address for \(host)")))
             }
             freeaddrinfo(found)
         } else {
-            box.result = .failure(
-                status == EAI_SYSTEM ? systemFailure() : .network(String(cString: gai_strerror(status))))
+            box.store(.failure(
+                status == EAI_SYSTEM ? systemFailure() : .network(String(cString: gai_strerror(status)))))
         }
         done.signal()
     }
-    guard done.wait(timeout: .now() + lookupTimeout) == .success, let result = box.result else {
+    guard done.wait(timeout: .now() + lookupTimeout) == .success, let result = box.load() else {
         throw Failure.network("lookup timed out for \(host)")
     }
     return try result.get()
@@ -751,6 +766,7 @@ func handle(_ interface: String, _ claimed: () -> Bool) -> Bool {
     return true
 }
 
+@MainActor
 func stages() -> [String: String] {
     guard let store,
         let values = SCDynamicStoreCopyMultiple(store, nil, [stageKeys] as CFArray) as? [String: Any]
@@ -765,6 +781,7 @@ func stages() -> [String: String] {
     return result
 }
 
+@MainActor
 func react() {
     let waiting = Set(stages().filter { $0.value == claimedStage }.keys)
     settled.formIntersection(waiting)
@@ -821,8 +838,10 @@ func commandOff() -> Int32 {
     brewService("stop", serviceName).ok ? report() : fail("cannot stop service")
 }
 
+@MainActor
 func commandRun() -> Int32 {
-    guard let created = SCDynamicStoreCreate(nil, serviceName as CFString, { _, _, _ in react() }, nil),
+    guard let created = SCDynamicStoreCreate(
+            nil, serviceName as CFString, { _, _, _ in MainActor.assumeIsolated { react() } }, nil),
         SCDynamicStoreSetNotificationKeys(created, nil, [stageKeys] as CFArray),
         SCDynamicStoreSetDispatchQueue(created, .main)
     else {
@@ -843,7 +862,7 @@ switch Array(CommandLine.arguments.dropFirst()) {
 case ["on"]: exit(commandOn())
 case ["off"]: exit(commandOff())
 case ["status"]: exit(report())
-case ["run"]: exit(commandRun())
+case ["run"]: exit(MainActor.assumeIsolated { commandRun() })
 case ["-h"], ["--help"]: print(usage)
 default:
     FileHandle.standardError.write(Data((usage + "\n").utf8))
