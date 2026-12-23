@@ -607,6 +607,34 @@ do {
     let elapsed = now() - started
     check(perfResult != nil && perfResult!.fields.isEmpty, "hiddenForm handles unclosed input with 500 attributes")
     check(elapsed < 1.0, "hiddenForm completes quickly on repeated attributes (\(elapsed)s)")
+
+    check(
+        hiddenForm(#"<form-custom action="/evil"><input name="a" value="1"></form>"#) == nil,
+        "hiddenForm ignores hyphenated custom form tags"
+    )
+    if let customInput = hiddenForm(#"<form action="/ok"><input-custom name="bad" value="1"><input name="good" value="2"></form>"#) {
+        check(
+            fieldsEqual(customInput.fields, [("good", "2")]),
+            "hiddenForm ignores hyphenated custom input tags"
+        )
+    } else {
+        check(false, "hiddenForm returned nil for form with custom input tag")
+    }
+
+    let unclosedForms = String(repeating: "<form action=\"/x\">", count: 5_000)
+    let t1 = now()
+    check(hiddenForm(unclosedForms) == nil, "hiddenForm returns nil for 5k unclosed forms")
+    check(now() - t1 < 1.0, "hiddenForm completes linearly on 5k unclosed forms")
+
+    let leadingClose = "</form>" + unclosedForms
+    let t2 = now()
+    check(hiddenForm(leadingClose) == nil, "hiddenForm returns nil when only closing tag precedes unclosed forms")
+    check(now() - t2 < 1.0, "hiddenForm breaks early when no closing tag remains")
+
+    let dummyForms = String(repeating: "<form id=\"a\">", count: 5_000) + "</form>"
+    let t3 = now()
+    check(hiddenForm(dummyForms) == nil, "hiddenForm returns nil for 5k actionless forms with trailing close")
+    check(now() - t3 < 1.0, "hiddenForm completes linearly on 5k actionless forms with trailing close")
 }
 
 // MARK: 8. consentFields
@@ -833,6 +861,14 @@ do {
         _ = try receiveRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
     }, verify: isNetwork("UnsupportedTransferEncoding"))
 
+    checkThrows("receive rejects simultaneous Transfer-Encoding and Content-Length", {
+        _ = try receiveRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n")
+    }, verify: isNetwork("AmbiguousFraming"))
+
+    checkThrows("receive rejects simultaneous Content-Length and Transfer-Encoding", {
+        _ = try receiveRaw("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: gzip\r\n\r\n")
+    }, verify: isNetwork("AmbiguousFraming"))
+
     let closeDelimited = try receiveRaw("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-body")
     checkEqual(closeDelimited.text, "close-body", "receive close-delimited body")
 
@@ -903,10 +939,11 @@ do {
     let trickleElapsed = now() - trickleStart
     check(trickleElapsed < 1.0, "receive timed out promptly against trickling peer (\(trickleElapsed)s)")
 
-    let bothCLAndTE = try receiveRaw(
-        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
-    )
-    checkEqual(bothCLAndTE.text, "hello", "receive prefers chunked when both Transfer-Encoding and Content-Length exist")
+    checkThrows("receive rejects response with both Content-Length and Transfer-Encoding: chunked", {
+        _ = try receiveRaw(
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        )
+    }, verify: isNetwork("AmbiguousFraming"))
 
     let headerPrefix = "HTTP/1.1 200 OK\r\nX-A: "
     let headerSuffix = "\r\n\r\n"
@@ -1035,6 +1072,9 @@ do {
     checkEqual(env["HOMEBREW_FORCE_API_AUTO_UPDATE"], nil, "brewEnvironment removes HOMEBREW_FORCE_API_AUTO_UPDATE")
     checkEqual(env["HOMEBREW_ANALYTICS_DEBUG"], nil, "brewEnvironment removes HOMEBREW_ANALYTICS_DEBUG")
     checkEqual(env["PATH"], "/usr/bin:/bin", "brewEnvironment preserves unrelated variables")
+    checkEqual(env["HOME"], NSHomeDirectory(), "brewEnvironment populates missing HOME")
+    checkEqual(brewEnvironment(from: ["HOME": ""])["HOME"], NSHomeDirectory(), "brewEnvironment populates empty HOME")
+    checkEqual(brewEnvironment(from: ["HOME": "/custom/home"])["HOME"], "/custom/home", "brewEnvironment preserves non-empty HOME")
 
     let fm = FileManager.default
     let tempDir = fm.temporaryDirectory.appendingPathComponent("freepass-brew-test-\(UUID().uuidString)")
