@@ -443,6 +443,9 @@ func receive(_ socket: Int32, deadline: Double = now() + Double(httpTimeout)) th
     }
     let transferEncodings = response.header("Transfer-Encoding")
     let contentLengths = response.header("Content-Length")
+    if !transferEncodings.isEmpty && !contentLengths.isEmpty {
+        throw Failure.network("AmbiguousFraming")
+    }
     if !transferEncodings.isEmpty {
         guard transferEncodings.count == 1,
             transferEncodings[0].trimmingCharacters(in: .whitespaces).lowercased() == "chunked"
@@ -613,17 +616,23 @@ func attribute(_ name: String, in tag: String) -> String? {
 }
 
 func hiddenForm(_ text: String) -> (action: String, fields: Fields)? {
-    let openRegex = try! NSRegularExpression(pattern: #"<form\b([^>]*)>"#, options: .caseInsensitive)
+    guard var nextClose = text.range(of: "</form>", options: .caseInsensitive) else {
+        return nil
+    }
+    let openRegex = try! NSRegularExpression(pattern: #"<form\s+([^>]*)>"#, options: .caseInsensitive)
+    let inputRegex = try! NSRegularExpression(pattern: #"<input\s+[^>]*>"#, options: .caseInsensitive)
     let source = text as NSString
     for match in openRegex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
-        guard let bodyStart = Range(match.range, in: text)?.upperBound,
-            let closeRange = text.range(of: "</form>", options: .caseInsensitive, range: bodyStart..<text.endIndex)
-        else { continue }
+        guard let bodyStart = Range(match.range, in: text)?.upperBound else { continue }
+        if bodyStart > nextClose.lowerBound {
+            guard let found = text.range(of: "</form>", options: .caseInsensitive, range: bodyStart..<text.endIndex)
+            else { break }
+            nextClose = found
+        }
         let attributes = source.substring(with: match.range(at: 1))
         guard let action = attribute("action", in: attributes), !action.isEmpty else { continue }
-        let body = String(text[bodyStart..<closeRange.lowerBound])
+        let body = String(text[bodyStart..<nextClose.lowerBound])
         var fields: Fields = []
-        let inputRegex = try! NSRegularExpression(pattern: #"<input\b[^>]*>"#, options: .caseInsensitive)
         let bodyNS = body as NSString
         for tagMatch in inputRegex.matches(in: body, range: NSRange(location: 0, length: bodyNS.length)) {
             let tag = bodyNS.substring(with: tagMatch.range)
@@ -901,6 +910,12 @@ func brewEnvironment(
     from base: [String: String] = ProcessInfo.processInfo.environment
 ) -> [String: String] {
     var env = base
+    if (env["HOME"] ?? "").isEmpty {
+        let home = NSHomeDirectory()
+        if !home.isEmpty {
+            env["HOME"] = home
+        }
+    }
     env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
     env["HOMEBREW_API_UPDATED"] = "1"
     env["HOMEBREW_NO_ANALYTICS"] = "1"
