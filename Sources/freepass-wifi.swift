@@ -24,8 +24,8 @@ let maxHeaderBytes = 65_536
 let maxBodyBytes = 1_048_576
 let secretKeys: Set = ["id", "ip", "mac", "ap_mac"]
 
-var store: SCDynamicStore?
-var settled = Set<String>()
+nonisolated(unsafe) var store: SCDynamicStore?
+nonisolated(unsafe) var settled = Set<String>()
 
 let usage = """
     usage: freepass-wifi {on,off,status}
@@ -51,6 +51,15 @@ func assign(_ fields: inout Fields, _ key: String, _ value: String) {
     if let index = fields.firstIndex(where: { $0.key == key }) {
         fields[index].value = value
     } else {
+        fields.append((key, value))
+    }
+}
+
+func assign(_ fields: inout Fields, _ index: inout [String: Int], _ key: String, _ value: String) {
+    if let pos = index[key] {
+        fields[pos].value = value
+    } else {
+        index[key] = fields.count
         fields.append((key, value))
     }
 }
@@ -511,6 +520,7 @@ class Session {
     let ifindex: UInt32
     let trace: (String) -> Void
     var cookies: Fields = []
+    private var cookieIndex: [String: Int] = [:]
     var count = 0
 
     init(_ ifindex: UInt32, trace: @escaping (String) -> Void = { _ in }) {
@@ -524,7 +534,7 @@ class Session {
         guard !name.isEmpty, !hasUnsafeCookieNameChars(name), !hasUnsafeCookieValueChars(value) else {
             return
         }
-        assign(&cookies, name, value)
+        assign(&cookies, &cookieIndex, name, value)
     }
 
     func collectCookies(from response: Response) {
@@ -608,21 +618,34 @@ class Session {
 
 // MARK: Portal
 
-func attribute(_ name: String, in tag: String) -> String? {
-    let escaped = NSRegularExpression.escapedPattern(for: name)
-    let pattern = #"(?:^|\s)"# + escaped + #"\s*=\s*(?:"([^"]*)"|'([^']*)')"#
-    guard let match = groups(pattern, tag, .caseInsensitive).first else { return nil }
-    return !match[0].isEmpty ? match[0] : match[1]
+let formOpenRegex = try! NSRegularExpression(pattern: #"<form\s([^<>]*)>"#, options: .caseInsensitive)
+let inputTagRegex = try! NSRegularExpression(pattern: #"<input\s[^<>]*>"#, options: .caseInsensitive)
+let actionAttrRegex = try! NSRegularExpression(
+    pattern: #"(?:^|\s)action\s*=\s*(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive)
+let nameAttrRegex = try! NSRegularExpression(
+    pattern: #"(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive)
+let valueAttrRegex = try! NSRegularExpression(
+    pattern: #"(?:^|\s)value\s*=\s*(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive)
+
+func attribute(_ regex: NSRegularExpression, in tag: String) -> String? {
+    let source = tag as NSString
+    guard let match = regex.firstMatch(in: tag, range: NSRange(location: 0, length: source.length)) else {
+        return nil
+    }
+    let doubleRange = match.range(at: 1)
+    if doubleRange.location != NSNotFound {
+        return source.substring(with: doubleRange)
+    }
+    let singleRange = match.range(at: 2)
+    return singleRange.location != NSNotFound ? source.substring(with: singleRange) : nil
 }
 
 func hiddenForm(_ text: String) -> (action: String, fields: Fields)? {
     guard var nextClose = text.range(of: "</form>", options: .caseInsensitive) else {
         return nil
     }
-    let openRegex = try! NSRegularExpression(pattern: #"<form\s+([^>]*)>"#, options: .caseInsensitive)
-    let inputRegex = try! NSRegularExpression(pattern: #"<input\s+[^>]*>"#, options: .caseInsensitive)
     let source = text as NSString
-    for match in openRegex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+    for match in formOpenRegex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
         guard let bodyStart = Range(match.range, in: text)?.upperBound else { continue }
         if bodyStart > nextClose.lowerBound {
             guard let found = text.range(of: "</form>", options: .caseInsensitive, range: bodyStart..<text.endIndex)
@@ -630,14 +653,15 @@ func hiddenForm(_ text: String) -> (action: String, fields: Fields)? {
             nextClose = found
         }
         let attributes = source.substring(with: match.range(at: 1))
-        guard let action = attribute("action", in: attributes), !action.isEmpty else { continue }
+        guard let action = attribute(actionAttrRegex, in: attributes), !action.isEmpty else { continue }
         let body = String(text[bodyStart..<nextClose.lowerBound])
         var fields: Fields = []
+        var fieldIndex: [String: Int] = [:]
         let bodyNS = body as NSString
-        for tagMatch in inputRegex.matches(in: body, range: NSRange(location: 0, length: bodyNS.length)) {
+        for tagMatch in inputTagRegex.matches(in: body, range: NSRange(location: 0, length: bodyNS.length)) {
             let tag = bodyNS.substring(with: tagMatch.range)
-            if let name = attribute("name", in: tag), !name.isEmpty {
-                assign(&fields, name, attribute("value", in: tag) ?? "")
+            if let name = attribute(nameAttrRegex, in: tag), !name.isEmpty {
+                assign(&fields, &fieldIndex, name, attribute(valueAttrRegex, in: tag) ?? "")
             }
         }
         return (action, fields)
@@ -651,6 +675,7 @@ func consentFields(_ text: String) throws -> Fields {
     var firstParsed: Fields?
     for match in blocks {
         var fields: Fields = []
+        var fieldIndex: [String: Int] = [:]
         var valid = true
         for rawLine in match[0].split(whereSeparator: \.isNewline) {
             for rawEntry in rawLine.split(separator: ",") {
@@ -663,11 +688,11 @@ func consentFields(_ text: String) throws -> Fields {
                 }
                 let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
                 if value == "device" {
-                    assign(&fields, pair[0], "pc")
+                    assign(&fields, &fieldIndex, pair[0], "pc")
                 } else if value.count > 1, let quote = value.first, value.last == quote,
                     "\"'".contains(quote), !value.dropFirst().dropLast().contains(quote)
                 {
-                    assign(&fields, pair[0], String(value.dropFirst().dropLast()))
+                    assign(&fields, &fieldIndex, pair[0], String(value.dropFirst().dropLast()))
                 } else {
                     valid = false
                     break

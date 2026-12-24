@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-var passed = 0
-var failed = 0
+nonisolated(unsafe) var passed = 0
+nonisolated(unsafe) var failed = 0
 
 func check(_ condition: Bool, _ message: String, line: Int = #line) {
     if condition {
@@ -61,7 +61,7 @@ func fieldsEqual(_ actual: Fields, _ expected: Fields) -> Bool {
         && zip(actual, expected).allSatisfy { $0.key == $1.key && $0.value == $1.value }
 }
 
-final class CancelSignal {
+final class CancelSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private let semaphore = DispatchSemaphore(value: 0)
@@ -546,6 +546,15 @@ do {
         ("exp", "2"),
     ]
     check(fieldsEqual(session.cookies, expected), "collectCookies/storeCookie filters malformed and updates existing (got \(session.cookies))")
+
+    let manyCookieSession = Session(0)
+    let manyCookieBody = (0..<5_000).map { "document.cookie = \"k\($0)=v\($0); path=/\";" }.joined(separator: "\n")
+    let manyCookieStart = now()
+    manyCookieSession.collectCookies(from: Response(status: 200, headers: [], body: Data(manyCookieBody.utf8)))
+    let manyCookieElapsed = now() - manyCookieStart
+    checkEqual(manyCookieSession.cookies.count, 5_000, "collectCookies stores 5k unique cookies")
+    checkEqual(manyCookieSession.cookies.last?.value, "v4999", "collectCookies preserves insertion order for last cookie")
+    check(manyCookieElapsed < 1.0, "collectCookies completes linearly on 5k unique cookies (\(manyCookieElapsed)s)")
 }
 
 // MARK: 7. hiddenForm
@@ -635,6 +644,36 @@ do {
     let t3 = now()
     check(hiddenForm(dummyForms) == nil, "hiddenForm returns nil for 5k actionless forms with trailing close")
     check(now() - t3 < 1.0, "hiddenForm completes linearly on 5k actionless forms with trailing close")
+
+    let unclosedOpenFollowedByClose = String(repeating: "<form ", count: 5_000) + "</form>"
+    let t4 = now()
+    check(hiddenForm(unclosedOpenFollowedByClose) == nil, "hiddenForm returns nil for 5k unclosed form opens with trailing close")
+    check(now() - t4 < 1.0, "hiddenForm completes linearly on 5k unclosed form opens with trailing close")
+
+    let unclosedInputs = "<form action=\"/x\">" + String(repeating: "<input ", count: 5_000) + "</form>"
+    let t5 = now()
+    let r5 = hiddenForm(unclosedInputs)
+    check(r5 != nil && r5!.fields.isEmpty, "hiddenForm handles 5k unclosed inputs inside form")
+    check(now() - t5 < 1.0, "hiddenForm completes linearly on 5k unclosed inputs inside form")
+
+    let formWhitespace = "<form " + String(repeating: " ", count: 50_000) + "</form>"
+    let t6 = now()
+    check(hiddenForm(formWhitespace) == nil, "hiddenForm returns nil for 50k spaces in unclosed form")
+    check(now() - t6 < 1.0, "hiddenForm completes linearly on 50k spaces in unclosed form")
+
+    let inputWhitespace = "<form action=\"/x\"><input " + String(repeating: " ", count: 50_000) + "</form>"
+    let t7 = now()
+    let r7 = hiddenForm(inputWhitespace)
+    check(r7 != nil && r7!.fields.isEmpty, "hiddenForm handles 50k spaces in unclosed input")
+    check(now() - t7 < 1.0, "hiddenForm completes linearly on 50k spaces in unclosed input")
+
+    let manyInputs = "<form action=\"/x\">"
+        + (0..<10_000).map { "<input name=\"k\($0)\" value=\"\($0)\">" }.joined()
+        + "</form>"
+    let t8 = now()
+    let r8 = hiddenForm(manyInputs)
+    checkEqual(r8?.fields.count, 10_000, "hiddenForm parses 10k unique inputs")
+    check(now() - t8 < 1.0, "hiddenForm completes linearly on 10k unique inputs (\(now() - t8)s)")
 }
 
 // MARK: 8. consentFields
@@ -867,6 +906,10 @@ do {
 
     checkThrows("receive rejects simultaneous Content-Length and Transfer-Encoding", {
         _ = try receiveRaw("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: gzip\r\n\r\n")
+    }, verify: isNetwork("AmbiguousFraming"))
+
+    checkThrows("receive rejects empty Transfer-Encoding with Content-Length", {
+        _ = try receiveRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: \r\nContent-Length: 5\r\n\r\nhello")
     }, verify: isNetwork("AmbiguousFraming"))
 
     let closeDelimited = try receiveRaw("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-body")
@@ -1121,7 +1164,7 @@ do {
     check(true, "sendAll succeeds immediately for empty data")
 
     let payload = Data((0..<(256 * 1024 + 137)).map { UInt8($0 & 0xFF) })
-    var received = Data()
+    nonisolated(unsafe) var received = Data()
     let readDone = DispatchSemaphore(value: 0)
     DispatchQueue.global().async {
         var buf = [UInt8](repeating: 0, count: 16_384)
