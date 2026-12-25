@@ -5,6 +5,7 @@ macOS agent that sends the KT_starbucks captive portal consent request on each j
 ## Layout
 
 - `Sources/freepass-wifi.swift`: the whole program. CLI (`on`, `off`, `status`, hidden `run`), stage watcher, HTTP client, portal flow.
+- `Tests/main.swift`: offline unit tests for URL/header guards, HTTP framing, portal parsing, consent result, and service status.
 - `README.md`: macOS behavior, log, update and uninstall, in Korean. Install and the terms each request agrees to live in the `freepass-wifi` README.
 - `docs/teardown.md`: portal and macOS analysis in Korean.
 - `CHANGELOG.md`: user-facing changes in polite Korean (합니다체), `## Unreleased` on top, then one section per version.
@@ -16,9 +17,11 @@ macOS agent that sends the KT_starbucks captive portal consent request on each j
 ```
 swiftc -O -swift-version 5 -module-name FreepassWifi -o "$TMPDIR/freepass-wifi" Sources/freepass-wifi.swift
 "$TMPDIR/freepass-wifi" --help
+cat Sources/freepass-wifi.swift Tests/main.swift | swiftc -O -swift-version 5 -DTESTING -module-name FreepassWifiTests -o "$TMPDIR/freepass-wifi-tests" -
+"$TMPDIR/freepass-wifi-tests"
 ```
 
-There is no test suite. The portal flow can only be verified at a store; the service logs to `$(brew --prefix)/var/log/freepass-wifi.log`.
+Offline logic is tested by `Tests/main.swift`. The live portal flow can only be verified at a store; the service logs to `$(brew --prefix)/var/log/freepass-wifi.log`.
 Do not run `freepass-wifi on` or `off` while developing: they restart or stop the installed service. `status` is read-only.
 
 ## Release
@@ -28,7 +31,7 @@ Rename `## Unreleased` in `CHANGELOG.md` to `## X.Y.Z`, add an empty `## Unrelea
 ## Rules
 
 - Requests match the browser's: header order, cookies, form encoding, HTTP/1.1. Which of these the portal checks is unknown.
-- Bind every connection to the Wi-Fi interface with `IP_BOUND_IF`. Never call `CNMarkPortalOffline`. On failure, open the portal in the browser.
+- Bind DNS lookup and TCP connections to the Wi-Fi interface (`DNSServiceGetAddrInfo` + `IP_BOUND_IF`). Never call `CNMarkPortalOffline`. On failure, open the portal in the browser.
 - Data is only POSTed under `first.wifi.olleh.com/starbucks/`.
 - Act only when the stage is `ThirdPartyApp`; that already limits the agent to the claimed SSIDs.
 - Handle only what the documented portal flow needs. No general-purpose URL or HTTP features.

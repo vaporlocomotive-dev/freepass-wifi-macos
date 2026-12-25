@@ -1,11 +1,12 @@
 import Foundation
 import SystemConfiguration
 import SystemConfiguration.CaptiveNetwork
+import dnssd
 
 let probeURL = "http://captive.apple.com/hotspot-detect.html"
 let portalHost = "first.wifi.olleh.com"
 let portalPath = "/starbucks/"
-let branchLink = #"["'](http://first\.wifi\.olleh\.com/webauth/redirection\w*\.php[^"']*)["']"#
+let branchLink = #"["'](http://first\.wifi\.olleh\.com/webauth/redirection[A-Za-z0-9_]*\.php(?:\?[^"'#\s\x00-\x1f\x7f]*)?)["']"#
 let consentPage = "auth_issue.php"
 let welcomeMark = "wireless.do"
 let ssids = ["KT_starbucks", "KT_starbucks_Secure"]
@@ -16,14 +17,15 @@ let userAgent =
 let stageKeys = "State:/Network/Interface/[^/]+/CaptiveNetwork"
 let claimedStage = "ThirdPartyApp"
 let httpTimeout = 8
-let maxResponseBytes = 1 << 20
 let lookupTimeout = 4.0
 let openWait = 30.0
 let retryWindow = 10.0
+let maxHeaderBytes = 65_536
+let maxBodyBytes = 1_048_576
 let secretKeys: Set = ["id", "ip", "mac", "ap_mac"]
 
-var store: SCDynamicStore?
-var settled = Set<String>()
+nonisolated(unsafe) var store: SCDynamicStore?
+nonisolated(unsafe) var settled = Set<String>()
 
 let usage = """
     usage: freepass-wifi {on,off,status}
@@ -49,6 +51,15 @@ func assign(_ fields: inout Fields, _ key: String, _ value: String) {
     if let index = fields.firstIndex(where: { $0.key == key }) {
         fields[index].value = value
     } else {
+        fields.append((key, value))
+    }
+}
+
+func assign(_ fields: inout Fields, _ index: inout [String: Int], _ key: String, _ value: String) {
+    if let pos = index[key] {
+        fields[pos].value = value
+    } else {
+        index[key] = fields.count
         fields.append((key, value))
     }
 }
@@ -124,11 +135,32 @@ struct Address {
     var string: String { root + path + (query.isEmpty ? "" : "?\(query)") }
 }
 
+func hasUnsafeURLChars(_ text: String) -> Bool {
+    text.utf8.contains { $0 <= 0x20 || $0 == 0x7F }
+}
+
+func hasUnsafeCookieNameChars(_ text: String) -> Bool {
+    text.utf8.contains { $0 <= 0x20 || $0 == 0x7F || $0 == UInt8(ascii: "=") || $0 == UInt8(ascii: ";") }
+}
+
+func hasUnsafeCookieValueChars(_ text: String) -> Bool {
+    text.utf8.contains { $0 < 0x20 || $0 == 0x7F || $0 == UInt8(ascii: ";") }
+}
+
 func join(_ base: String, _ reference: String) -> String {
     if !Address(reference).scheme.isEmpty {
         return reference
     }
     let origin = Address(base)
+    if reference.isEmpty {
+        return origin.root + origin.path
+    }
+    if reference.hasPrefix("?") {
+        return origin.root + origin.path + reference
+    }
+    if reference.hasPrefix("//") {
+        return origin.scheme + ":" + reference
+    }
     if reference.hasPrefix("/") {
         return origin.root + reference
     }
@@ -141,15 +173,18 @@ func hasControl(_ text: String) -> Bool {
 }
 
 func inPortal(_ url: String) -> Bool {
+    guard !hasUnsafeURLChars(url), !url.contains("\\") else { return false }
     let target = Address(url)
     guard target.scheme == "http", target.host.lowercased() == portalHost,
         target.path.hasPrefix(portalPath), !hasControl(target.path), !hasControl(target.query),
-        !target.path.contains("\\")
+        !target.path.contains("//")
     else { return false }
     var decoded = target.path
     for _ in 0..<8 {
         guard let next = decoded.removingPercentEncoding else { return false }
-        if hasControl(next) || next.contains("\\") || next.split(separator: "/").contains("..") {
+        if hasControl(next) || next.contains("\\") || next.contains("//")
+            || next.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
+        {
             return false
         }
         if next == decoded { return true }
@@ -162,8 +197,10 @@ func masked(_ url: String) -> String {
     var target = Address(url)
     target.query = target.query.split(separator: "&").map { pair in
         let parts = pair.split(separator: "=", maxSplits: 1)
-        let key = (parts.first.flatMap { String($0).removingPercentEncoding } ?? String(parts.first ?? "")).lowercased()
-        return parts.count == 2 && secretKeys.contains(key) ? "\(parts[0])=<masked>" : String(pair)
+        guard parts.count == 2 else { return String(pair) }
+        let rawKey = String(parts[0])
+        let key = (rawKey.removingPercentEncoding ?? rawKey).lowercased()
+        return secretKeys.contains(key) ? "\(rawKey)=<masked>" : String(pair)
     }.joined(separator: "&")
     return target.string
 }
@@ -174,95 +211,123 @@ func systemFailure(_ code: Int32 = errno) -> Failure {
     .network(String(cString: strerror(code)))
 }
 
-func resolve(_ host: String) throws -> in_addr {
-    final class Box: @unchecked Sendable {
-        private let lock = NSLock()
-        private var result: Result<in_addr, Failure>?
-
-        func store(_ value: Result<in_addr, Failure>) {
-            lock.lock()
-            result = value
-            lock.unlock()
-        }
-
-        func load() -> Result<in_addr, Failure>? {
-            lock.lock()
-            defer { lock.unlock() }
-            return result
-        }
+func waitSocket(_ socket: Int32, _ events: Int16, deadline: Double) throws {
+    while true {
+        let remaining = deadline - now()
+        guard remaining > 0 else { throw Failure.network("timed out") }
+        let ms = Int32(min(ceil(remaining * 1000), Double(Int32.max)))
+        var pending = pollfd(fd: socket, events: events, revents: 0)
+        let ready = poll(&pending, 1, ms)
+        if ready > 0 { return }
+        if ready == 0 { throw Failure.network("timed out") }
+        if errno == EINTR { continue }
+        throw systemFailure()
     }
-    let box = Box()
-    let done = DispatchSemaphore(value: 0)
-    DispatchQueue.global().async {
-        var hints = addrinfo()
-        hints.ai_family = AF_INET
-        hints.ai_socktype = SOCK_STREAM
-        var found: UnsafeMutablePointer<addrinfo>?
-        let status = getaddrinfo(host, nil, &hints, &found)
-        if status == 0, let found {
-            if let address = found.pointee.ai_addr {
-                box.store(.success(
-                    address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }))
-            } else {
-                box.store(.failure(.network("no address for \(host)")))
-            }
-            freeaddrinfo(found)
-        } else {
-            box.store(.failure(
-                status == EAI_SYSTEM ? systemFailure() : .network(String(cString: gai_strerror(status)))))
-        }
-        done.signal()
-    }
-    guard done.wait(timeout: .now() + lookupTimeout) == .success, let result = box.load() else {
-        throw Failure.network("lookup timed out for \(host)")
-    }
-    return try result.get()
 }
 
-func connectBound(_ host: String, _ ifindex: UInt32) throws -> Int32 {
+func resolve(_ host: String, _ ifindex: UInt32, deadline: Double) throws -> in_addr {
+    guard ifindex != 0, !host.isEmpty, !host.utf8.contains(0) else {
+        throw Failure.network("invalid lookup")
+    }
+    var literal = in_addr()
+    let hasLeadingZeroOctet = host.split(separator: ".", omittingEmptySubsequences: false)
+        .contains { $0.count > 1 && $0.first == "0" }
+    if !hasLeadingZeroOctet, inet_pton(AF_INET, host, &literal) == 1 {
+        guard literal.s_addr != INADDR_ANY else { throw Failure.network("invalid lookup") }
+        return literal
+    }
+    final class LookupState {
+        var address: in_addr?
+        var error: DNSServiceErrorType?
+    }
+    let state = LookupState()
+    let callback: DNSServiceGetAddrInfoReply = { _, flags, _, errorCode, _, address, _, context in
+        guard let context else { return }
+        let state = Unmanaged<LookupState>.fromOpaque(context).takeUnretainedValue()
+        if errorCode != kDNSServiceErr_NoError {
+            if state.address == nil {
+                state.error = errorCode
+            }
+            return
+        }
+        guard state.address == nil, (flags & DNSServiceFlags(kDNSServiceFlagsAdd)) != 0,
+            let address, address.pointee.sa_family == sa_family_t(AF_INET),
+            Int(address.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size
+        else { return }
+        let candidate = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+            $0.pointee.sin_addr
+        }
+        if candidate.s_addr != INADDR_ANY {
+            state.address = candidate
+        } else if (flags & DNSServiceFlags(kDNSServiceFlagsMoreComing)) == 0 {
+            state.error = DNSServiceErrorType(kDNSServiceErr_NoSuchRecord)
+        }
+    }
+    return try withExtendedLifetime(state) {
+        var ref: DNSServiceRef?
+        let status = DNSServiceGetAddrInfo(
+            &ref, 0, ifindex, DNSServiceProtocol(kDNSServiceProtocol_IPv4), host, callback,
+            Unmanaged.passUnretained(state).toOpaque())
+        guard status == kDNSServiceErr_NoError, let sdRef = ref else {
+            throw Failure.network("lookup failed (\(status)) for \(host)")
+        }
+        defer { DNSServiceRefDeallocate(sdRef) }
+        let fd = DNSServiceRefSockFD(sdRef)
+        guard fd >= 0 else {
+            throw Failure.network("lookup failed for \(host)")
+        }
+        while state.address == nil && state.error == nil {
+            try waitSocket(fd, Int16(POLLIN), deadline: deadline)
+            let processed = DNSServiceProcessResult(sdRef)
+            guard processed == kDNSServiceErr_NoError else {
+                throw Failure.network("lookup failed (\(processed)) for \(host)")
+            }
+        }
+        if let address = state.address {
+            return address
+        }
+        if let code = state.error {
+            throw Failure.network("lookup failed (\(code)) for \(host)")
+        }
+        throw Failure.network("lookup returned no address for \(host)")
+    }
+}
+
+func connectBound(_ host: String, _ ifindex: UInt32, deadline: Double) throws -> Int32 {
+    guard ifindex != 0 else { throw Failure.network("invalid interface") }
     var address = sockaddr_in()
     address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     address.sin_family = sa_family_t(AF_INET)
     address.sin_port = in_port_t(80).bigEndian
-    address.sin_addr = try resolve(host)
+    address.sin_addr = try resolve(host, ifindex, deadline: min(deadline, now() + lookupTimeout))
     let socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
     guard socket >= 0 else { throw systemFailure() }
     do {
         var index = ifindex
         var on: Int32 = 1
-        var timeout = timeval(tv_sec: httpTimeout, tv_usec: 0)
         guard
             setsockopt(socket, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size)) == 0,
-            setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0,
-            setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
-            setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
+            setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0
         else { throw systemFailure() }
         let flags = fcntl(socket, F_GETFL)
-        guard flags >= 0, fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0 else { throw systemFailure() }
+        guard flags >= 0, fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw systemFailure()
+        }
         let connected = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(socket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
         if connected != 0 {
-            guard errno == EINPROGRESS || errno == EINTR else { throw systemFailure() }
-            let deadline = now() + Double(httpTimeout)
-            while true {
-                let ms = (deadline - now()) * 1000
-                guard ms > 0 else { throw Failure.network("timed out") }
-                let remaining = Int32(ceil(ms))
-                var pending = pollfd(fd: socket, events: Int16(POLLOUT), revents: 0)
-                let ready = poll(&pending, 1, remaining)
-                if ready < 0 && errno == EINTR { continue }
-                guard ready > 0 else { throw ready == 0 ? Failure.network("timed out") : systemFailure() }
-                break
-            }
+            guard errno == EINPROGRESS else { throw systemFailure() }
+            try waitSocket(socket, Int16(POLLOUT), deadline: deadline)
             var error: Int32 = 0
             var length = socklen_t(MemoryLayout<Int32>.size)
-            guard getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &length) == 0 else { throw systemFailure() }
+            guard getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &length) == 0 else {
+                throw systemFailure()
+            }
             guard error == 0 else { throw systemFailure(error) }
         }
-        guard fcntl(socket, F_SETFL, flags) == 0 else { throw systemFailure() }
         return socket
     } catch {
         close(socket)
@@ -270,16 +335,23 @@ func connectBound(_ host: String, _ ifindex: UInt32) throws -> Int32 {
     }
 }
 
-func sendAll(_ socket: Int32, _ data: Data) throws {
+func sendAll(_ socket: Int32, _ data: Data, deadline: Double) throws {
+    guard !data.isEmpty else { return }
     var offset = 0
     while offset < data.count {
-        let sent = data.withUnsafeBytes { Darwin.send(socket, $0.baseAddress! + offset, data.count - offset, 0) }
-        if sent < 0 {
-            if errno == EINTR { continue }
+        try waitSocket(socket, Int16(POLLOUT), deadline: deadline)
+        let sent = data.withUnsafeBytes {
+            Darwin.send(socket, $0.baseAddress! + offset, data.count - offset, 0)
+        }
+        if sent > 0 {
+            offset += sent
+        } else if sent == 0 {
+            throw Failure.network("connection closed")
+        } else if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
+            continue
+        } else {
             throw systemFailure()
         }
-        guard sent > 0 else { throw Failure.network("connection closed") }
-        offset += sent
     }
 }
 
@@ -295,52 +367,72 @@ struct Response {
     var text: String { String(decoding: body, as: UTF8.self) }
 }
 
-func receive(_ socket: Int32) throws -> Response {
+func receive(_ socket: Int32, deadline: Double = now() + Double(httpTimeout)) throws -> Response {
     var buffer = Data()
     var offset = 0
-    var totalBytes = 0
+    var chunk = [UInt8](repeating: 0, count: 65_536)
+    var totalRead = 0
+    var headerBytes = 0
+    var searchStart = 0
     var closed = false
-    var response = Response()
-    let deadline = now() + Double(httpTimeout)
 
     func compact() {
         if offset == buffer.count {
             buffer.removeAll(keepingCapacity: true)
             offset = 0
-        } else if offset >= 65536 {
-            buffer.removeSubrange(..<offset)
-            offset = 0
+            searchStart = 0
         }
     }
 
     func fill() throws {
-        if now() >= deadline {
-            throw Failure.network("timed out")
+        compact()
+        while true {
+            try waitSocket(socket, Int16(POLLIN), deadline: deadline)
+            let count = recv(socket, &chunk, chunk.count, 0)
+            if count < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                throw systemFailure()
+            }
+            if count == 0 {
+                closed = true
+                return
+            }
+            guard count <= maxHeaderBytes + maxBodyBytes - totalRead else {
+                throw Failure.network("ResponseTooLarge")
+            }
+            totalRead += count
+            buffer.append(contentsOf: chunk[..<count])
+            return
         }
-        var chunk = [UInt8](repeating: 0, count: 65536)
-        var count = 0
-        repeat {
-            count = recv(socket, &chunk, chunk.count, 0)
-        } while count < 0 && errno == EINTR
-        if count < 0 {
-            throw errno == EAGAIN ? Failure.network("timed out") : systemFailure()
-        }
-        closed = count == 0
-        totalBytes += count
-        if totalBytes > maxResponseBytes {
-            throw Failure.network("response too large")
-        }
-        buffer.append(contentsOf: chunk[..<count])
     }
 
-    func take(through marker: Data) throws -> Data {
+    func line(limit: Int? = nil) throws -> String {
         while true {
-            if let range = buffer.range(of: marker, in: offset..<buffer.count) {
-                let taken = Data(buffer[offset..<range.lowerBound])
-                offset = range.upperBound
+            let start = max(offset, searchStart)
+            if let index = buffer[start...].firstIndex(of: UInt8(ascii: "\n")) {
+                let rawLength = index - offset + 1
+                if let limit {
+                    headerBytes += rawLength
+                    guard headerBytes <= limit else { throw Failure.network("HeadersTooLarge") }
+                }
+                var raw = buffer[offset..<index]
+                offset = index + 1
+                searchStart = offset
+                if raw.last == UInt8(ascii: "\r") {
+                    raw = raw.dropLast()
+                }
+                if limit != nil && raw.contains(UInt8(ascii: "\r")) {
+                    throw Failure.network("AmbiguousFraming")
+                }
+                let result = String(decoding: raw, as: UTF8.self)
                 compact()
-                return taken
+                return result
             }
+            let unconsumed = buffer.count - offset
+            if let limit, headerBytes + unconsumed > limit {
+                throw Failure.network("HeadersTooLarge")
+            }
+            searchStart = buffer.count
             if closed { throw Failure.network("IncompleteRead") }
             try fill()
         }
@@ -353,34 +445,23 @@ func receive(_ socket: Int32) throws -> Response {
         }
         let taken = Data(buffer[offset..<(offset + count)])
         offset += count
+        searchStart = offset
         compact()
         return taken
     }
 
-    func line() throws -> String {
-        var raw = try take(through: Data("\n".utf8))
-        if raw.last == UInt8(ascii: "\r") {
-            raw.removeLast()
-        }
-        if raw.contains(UInt8(ascii: "\r")) {
-            throw Failure.network("ambiguous framing")
-        }
-        return String(decoding: raw, as: UTF8.self)
-    }
-
-    let statusLine = try line().split(separator: " ", maxSplits: 2)
+    var response = Response()
+    let statusLine = try line(limit: maxHeaderBytes).split(separator: " ", maxSplits: 2)
     guard statusLine.count >= 2,
         statusLine[0] == "HTTP/1.1" || statusLine[0] == "HTTP/1.0",
-        statusLine[1].count == 3,
-        statusLine[1].allSatisfy({ $0.isASCII && $0.isNumber }),
-        let status = Int(statusLine[1]),
-        (100...599).contains(status)
+        statusLine[1].count == 3, statusLine[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+        let status = Int(statusLine[1]), (100...599).contains(status)
     else {
         throw Failure.network("BadStatusLine")
     }
     response.status = status
     while true {
-        let header = try line()
+        let header = try line(limit: maxHeaderBytes)
         if header.isEmpty { break }
         guard let colon = header.firstIndex(of: ":") else { continue }
         let name = String(header[..<colon])
@@ -390,41 +471,28 @@ func receive(_ socket: Int32) throws -> Response {
         response.headers.append(
             (name, header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)))
     }
-    if (100...199).contains(response.status) || response.status == 204 || response.status == 304 {
-        return response
-    }
     let transferEncodings = response.header("Transfer-Encoding")
     let contentLengths = response.header("Content-Length")
     if !transferEncodings.isEmpty && !contentLengths.isEmpty {
-        throw Failure.network("ambiguous framing")
-    }
-    if (300...399).contains(response.status),
-        transferEncodings.isEmpty, contentLengths.isEmpty,
-        !response.header("Location").isEmpty
-    {
-        return response
+        throw Failure.network("AmbiguousFraming")
     }
     if !transferEncodings.isEmpty {
-        let codings = transferEncodings
-            .flatMap { $0.split(separator: ",", omittingEmptySubsequences: false) }
-            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-        guard codings == ["chunked"] else {
-            throw Failure.network("ambiguous framing")
+        guard transferEncodings.count == 1,
+            transferEncodings[0].trimmingCharacters(in: .whitespaces).lowercased() == "chunked"
+        else {
+            throw Failure.network("UnsupportedTransferEncoding")
         }
         while true {
-            let field = try line().split(separator: ";", omittingEmptySubsequences: false).first ?? ""
+            let field = try line().split(separator: ";", omittingEmptySubsequences: false)[0]
             let hex = field.trimmingCharacters(in: .whitespaces)
             guard !hex.isEmpty, hex.allSatisfy({ $0.isASCII && $0.isHexDigit }),
                 let size = Int(hex, radix: 16), size >= 0
             else {
                 throw Failure.network("IncompleteRead")
             }
-            if size == 0 {
-                while !(try line()).isEmpty {}
-                break
-            }
-            if size > maxResponseBytes || response.body.count > maxResponseBytes - size {
-                throw Failure.network("response too large")
+            if size == 0 { break }
+            guard size <= maxBodyBytes - response.body.count else {
+                throw Failure.network("ResponseTooLarge")
             }
             response.body.append(try take(count: size))
             guard try line().isEmpty else {
@@ -432,57 +500,48 @@ func receive(_ socket: Int32) throws -> Response {
             }
         }
     } else if !contentLengths.isEmpty {
-        let parsed = contentLengths.flatMap { $0.split(separator: ",", omittingEmptySubsequences: false) }
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard let first = parsed.first, !first.isEmpty,
-            parsed.allSatisfy({ $0 == first && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }),
-            let length = Int(first)
-        else {
-            throw Failure.network("ambiguous framing")
+        var parsedLength: Int?
+        for raw in contentLengths {
+            let value = raw.trimmingCharacters(in: .whitespaces)
+            guard !value.isEmpty, value.allSatisfy({ $0.isASCII && $0.isNumber }),
+                let length = Int(value), length >= 0
+            else {
+                throw Failure.network("BadContentLength")
+            }
+            if let parsedLength, parsedLength != length {
+                throw Failure.network("BadContentLength")
+            }
+            parsedLength = length
         }
-        if length > maxResponseBytes {
-            throw Failure.network("response too large")
+        let length = parsedLength!
+        guard length <= maxBodyBytes else {
+            throw Failure.network("ResponseTooLarge")
         }
         response.body = try take(count: length)
+    } else if (100...199).contains(response.status) || response.status == 204 || response.status == 304
+        || ((300...399).contains(response.status) && response.header("Location").contains { !$0.isEmpty })
+    {
+        return response
     } else {
-        while !closed { try fill() }
+        while !closed {
+            if buffer.count - offset > maxBodyBytes {
+                throw Failure.network("ResponseTooLarge")
+            }
+            try fill()
+        }
+        guard buffer.count - offset <= maxBodyBytes else {
+            throw Failure.network("ResponseTooLarge")
+        }
         response.body = Data(buffer[offset...])
     }
     return response
 }
 
-func validCookieName(_ name: String) -> Bool {
-    !name.isEmpty && !name.unicodeScalars.contains {
-        $0.value <= 0x20 || $0.value >= 0x7F || $0 == ";" || $0 == "="
-    }
-}
-
-func storeCookies(_ cookies: inout Fields, from response: Response) {
-    func set(_ key: String, _ value: String) {
-        guard validCookieName(key), !hasControl(value), !value.contains(";") else { return }
-        let existing = lookup(cookies, key)
-        if cookies.count >= 64 && existing == nil { return }
-        let previous = existing.map { key.utf8.count + $0.utf8.count } ?? 0
-        let total = cookies.reduce(0) { $0 + $1.key.utf8.count + $1.value.utf8.count } - previous
-        if total + key.utf8.count + value.utf8.count > 16384 { return }
-        assign(&cookies, key, value)
-    }
-    for line in response.header("Set-Cookie") {
-        let pair = line.split(separator: ";", omittingEmptySubsequences: false)[0]
-        let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-        let key = parts[0].trimmingCharacters(in: .whitespaces)
-        let value = parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
-        set(key, value)
-    }
-    for pair in groups(#"document\.cookie\s*=\s*"([^=;"]+)=([^;"]*)"#, response.text) {
-        set(pair[0].trimmingCharacters(in: .whitespaces), pair[1].trimmingCharacters(in: .whitespaces))
-    }
-}
-
-final class Session {
+class Session {
     let ifindex: UInt32
     let trace: (String) -> Void
     var cookies: Fields = []
+    private var cookieIndex: [String: Int] = [:]
     var count = 0
 
     init(_ ifindex: UInt32, trace: @escaping (String) -> Void = { _ in }) {
@@ -490,17 +549,37 @@ final class Session {
         self.trace = trace
     }
 
-    func request(
+    func storeCookie(_ rawName: String, _ rawValue: String) {
+        let name = rawName.trimmingCharacters(in: .whitespaces)
+        let value = rawValue.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !hasUnsafeCookieNameChars(name), !hasUnsafeCookieValueChars(value) else {
+            return
+        }
+        assign(&cookies, &cookieIndex, name, value)
+    }
+
+    func collectCookies(from response: Response) {
+        for line in response.header("Set-Cookie") {
+            let pair = line.split(separator: ";", omittingEmptySubsequences: false)[0]
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            storeCookie(String(parts[0]), String(parts[1]))
+        }
+        for pair in groups(#"document\.cookie\s*=\s*"([^=;"]+)=([^;"]*)(?:;|"(?!\s*\+))"#, response.text) {
+            storeCookie(pair[0], pair[1])
+        }
+    }
+
+    func buildRequest(
         _ url: String, data: Fields? = nil, referer: String? = nil, scripted: Bool = false
-    ) throws -> Response {
+    ) throws -> (method: String, target: Address, message: String) {
+        guard !hasUnsafeURLChars(url), referer.map({ !hasUnsafeURLChars($0) }) ?? true else {
+            throw Failure.unrecognized
+        }
         let target = Address(url)
-        let path = (target.path.isEmpty ? "/" : target.path) + (target.query.isEmpty ? "" : "?\(target.query)")
-        guard target.scheme == "http", !target.host.isEmpty,
-            !hasControl(target.host), !target.host.contains(" "),
-            !hasControl(path), !path.contains(" "),
-            referer.map({ !hasControl($0) }) ?? true,
-            data == nil || inPortal(url)
-        else { throw Failure.unrecognized }
+        guard target.scheme == "http", !target.host.isEmpty, data == nil || inPortal(url) else {
+            throw Failure.unrecognized
+        }
         let onPortal = target.host.lowercased() == portalHost
         var headers: Fields = [
             ("User-Agent", userAgent),
@@ -523,6 +602,7 @@ final class Session {
             headers.append(("Accept", "*/*"))
         }
         let method = data == nil ? "GET" : "POST"
+        let path = (target.path.isEmpty ? "/" : target.path) + (target.query.isEmpty ? "" : "?\(target.query)")
         let body = data.map(urlencode)
         var lines = [
             "\(method) \(path) HTTP/1.1",
@@ -534,83 +614,75 @@ final class Session {
         }
         lines += headers.map { "\($0.key): \($0.value)" }
         let message = lines.joined(separator: "\r\n") + "\r\n\r\n" + (body ?? "")
-        let socket = try connectBound(target.host, ifindex)
+        return (method, target, message)
+    }
+
+    func request(
+        _ url: String, data: Fields? = nil, referer: String? = nil, scripted: Bool = false
+    ) throws -> Response {
+        let built = try buildRequest(url, data: data, referer: referer, scripted: scripted)
+        let deadline = now() + Double(httpTimeout)
+        let socket = try connectBound(built.target.host, ifindex, deadline: deadline)
         defer { close(socket) }
-        try sendAll(socket, Data(message.utf8))
-        let response = try receive(socket)
-        if onPortal {
-            storeCookies(&cookies, from: response)
+        try sendAll(socket, Data(built.message.utf8), deadline: deadline)
+        let response = try receive(socket, deadline: deadline)
+        if built.target.host.lowercased() == portalHost {
+            collectCookies(from: response)
         }
         count += 1
         trace(
             String(format: "%02d", count)
-                + " \(method) \(masked(url)) -> \(response.status) \(response.body.count)B")
+                + " \(built.method) \(masked(url)) -> \(response.status) \(response.body.count)B")
         return response
     }
 }
 
 // MARK: Portal
 
-func matchFirst(_ regex: NSRegularExpression, _ text: String) -> String? {
-    let source = text as NSString
-    guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: source.length)),
-        match.numberOfRanges > 1
-    else { return nil }
-    let range = match.range(at: 1)
-    return range.location == NSNotFound ? "" : source.substring(with: range)
+let formOpenRegex = try! NSRegularExpression(pattern: #"<form\s([^<>]*)>"#, options: .caseInsensitive)
+let inputTagRegex = try! NSRegularExpression(pattern: #"<input\s[^<>]*>"#, options: .caseInsensitive)
+let actionAttrRegex = try! NSRegularExpression(
+    pattern: #"(?:^|\s)action\s*=\s*(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive)
+let nameAttrRegex = try! NSRegularExpression(
+    pattern: #"(?:^|\s)name\s*=\s*(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive)
+let valueAttrRegex = try! NSRegularExpression(
+    pattern: #"(?:^|\s)value\s*=\s*(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive)
+
+func attribute(_ regex: NSRegularExpression, in tag: String) -> String? {
+    let source = tag as NSString
+    guard let match = regex.firstMatch(in: tag, range: NSRange(location: 0, length: source.length)) else {
+        return nil
+    }
+    let doubleRange = match.range(at: 1)
+    if doubleRange.location != NSNotFound {
+        return source.substring(with: doubleRange)
+    }
+    let singleRange = match.range(at: 2)
+    return singleRange.location != NSNotFound ? source.substring(with: singleRange) : nil
 }
 
 func hiddenForm(_ text: String) -> (action: String, fields: Fields)? {
     guard var nextClose = text.range(of: "</form>", options: .caseInsensitive) else {
         return nil
     }
-    let actionRegex = try! NSRegularExpression(pattern: #"(?:^|\s)action="([^"]*)""#, options: .caseInsensitive)
-    let nameRegex = try! NSRegularExpression(pattern: #"(?:^|\s)name="([^"]+)""#, options: .caseInsensitive)
-    let valueRegex = try! NSRegularExpression(pattern: #"(?:^|\s)value="([^"]*)""#, options: .caseInsensitive)
-    var cursor = text.startIndex
-    while let openRange = text.range(of: "<form", options: .caseInsensitive, range: cursor..<text.endIndex) {
-        let after = openRange.upperBound
-        if after < text.endIndex {
-            let next = text[after]
-            if next.isLetter || next.isNumber || next == "_" || next == "-" {
-                cursor = after
-                continue
-            }
-        }
-        guard let tagEnd = text.range(of: ">", range: after..<text.endIndex) else {
-            break
-        }
-        let bodyStart = tagEnd.upperBound
-        cursor = bodyStart
+    let source = text as NSString
+    for match in formOpenRegex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+        guard let bodyStart = Range(match.range, in: text)?.upperBound else { continue }
         if bodyStart > nextClose.lowerBound {
-            guard let found = text.range(of: "</form>", options: .caseInsensitive, range: bodyStart..<text.endIndex) else {
-                break
-            }
+            guard let found = text.range(of: "</form>", options: .caseInsensitive, range: bodyStart..<text.endIndex)
+            else { break }
             nextClose = found
         }
-        let attributes = String(text[after..<tagEnd.lowerBound])
-        guard !attributes.isEmpty, let action = matchFirst(actionRegex, attributes) else {
-            continue
-        }
+        let attributes = source.substring(with: match.range(at: 1))
+        guard let action = attribute(actionAttrRegex, in: attributes), !action.isEmpty else { continue }
         let body = String(text[bodyStart..<nextClose.lowerBound])
         var fields: Fields = []
-        var inputCursor = body.startIndex
-        while let inputOpen = body.range(of: "<input", options: .caseInsensitive, range: inputCursor..<body.endIndex) {
-            let inputAfter = inputOpen.upperBound
-            if inputAfter < body.endIndex {
-                let next = body[inputAfter]
-                if next.isLetter || next.isNumber || next == "_" || next == "-" {
-                    inputCursor = inputAfter
-                    continue
-                }
-            }
-            guard let inputEnd = body.range(of: ">", range: inputAfter..<body.endIndex) else {
-                break
-            }
-            inputCursor = inputEnd.upperBound
-            let tag = String(body[inputAfter..<inputEnd.lowerBound])
-            if let name = matchFirst(nameRegex, tag), let value = matchFirst(valueRegex, tag) {
-                assign(&fields, name, value)
+        var fieldIndex: [String: Int] = [:]
+        let bodyNS = body as NSString
+        for tagMatch in inputTagRegex.matches(in: body, range: NSRange(location: 0, length: bodyNS.length)) {
+            let tag = bodyNS.substring(with: tagMatch.range)
+            if let name = attribute(nameAttrRegex, in: tag), !name.isEmpty {
+                assign(&fields, &fieldIndex, name, attribute(valueAttrRegex, in: tag) ?? "")
             }
         }
         return (action, fields)
@@ -619,35 +691,85 @@ func hiddenForm(_ text: String) -> (action: String, fields: Fields)? {
 }
 
 func consentFields(_ text: String) throws -> Fields {
-    guard let block = groups(#"data:\s*\{([^{}]*)\}\s*,\s*url:"#, text).first else {
-        throw Failure.unrecognized
-    }
-    var fields: Fields = []
-    for pair in groups(#"'(\w+)'\s*:\s*([^,\n]+)"#, block[0]) {
-        let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
-        if value == "device" {
-            assign(&fields, pair[0], "pc")
-        } else if value.count > 1, let quote = value.first, value.last == quote, "\"'".contains(quote),
-            !value.dropFirst().dropLast().contains(quote)
-        {
-            assign(&fields, pair[0], String(value.dropFirst().dropLast()))
-        } else {
-            throw Failure.unrecognized
+    let blocks = groups(#"data:\s*\{([^{}]*)\}\s*,\s*url:"#, text)
+    guard !blocks.isEmpty else { throw Failure.unrecognized }
+    var firstParsed: Fields?
+    for match in blocks {
+        var fields: Fields = []
+        var fieldIndex: [String: Int] = [:]
+        var valid = true
+        for rawLine in match[0].split(whereSeparator: \.isNewline) {
+            for rawEntry in rawLine.split(separator: ",") {
+                let entry = rawEntry.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !entry.isEmpty else { continue }
+                if entry.hasPrefix("//") { break }
+                guard let pair = groups(#"^'(\w+)'\s*:\s*(.+)$"#, entry).first else {
+                    valid = false
+                    break
+                }
+                let value = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if value == "device" {
+                    assign(&fields, &fieldIndex, pair[0], "pc")
+                } else if value.count > 1, let quote = value.first, value.last == quote,
+                    "\"'".contains(quote), !value.dropFirst().dropLast().contains(quote)
+                {
+                    assign(&fields, &fieldIndex, pair[0], String(value.dropFirst().dropLast()))
+                } else {
+                    valid = false
+                    break
+                }
+            }
+            if !valid { break }
+        }
+        guard valid, !fields.isEmpty else { continue }
+        if lookup(fields, "firstflag") == "starbucks" {
+            return fields
+        }
+        if firstParsed == nil {
+            firstParsed = fields
         }
     }
-    return fields
+    guard let firstParsed else { throw Failure.unrecognized }
+    return firstParsed
 }
 
 func online(_ reply: Response) -> Bool {
     reply.status == 200 && reply.text.contains("Success")
 }
 
-func authenticate(_ session: Session, _ entry: String) throws -> Outcome {
-    let entryPage = try session.request(entry).text
-    guard let branch = groups(branchLink, entryPage).first?[0] else {
+func consentOutcome(_ reply: Response) -> Outcome {
+    let bodyWithoutBOM = reply.body.starts(with: [0xEF, 0xBB, 0xBF]) ? Data(reply.body.dropFirst(3)) : reply.body
+    let textWithoutBOM = reply.text.hasPrefix("\u{FEFF}") ? String(reply.text.dropFirst()) : reply.text
+    let json = (try? JSONSerialization.jsonObject(with: bodyWithoutBOM))
+        ?? (try? JSONSerialization.jsonObject(with: Data(textWithoutBOM.utf8)))
+    let rawCode = (json as? [String: Any])?["result_cd"] as? String
+    let isOKStatus = (200...299).contains(reply.status)
+    let validCode: String? = rawCode.flatMap { value in
+        guard !value.isEmpty,
+            value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") })
+        else { return nil }
+        return String(value.prefix(32))
+    }
+    if validCode == "0000" && isOKStatus {
+        return Outcome(ok: true, text: "authorized")
+    }
+    if let code = validCode, code != "0000" {
+        return Outcome(ok: false, text: "consent rejected (\(code))")
+    }
+    return Outcome(ok: false, text: "consent rejected (\(isOKStatus ? "unreadable" : "HTTP \(reply.status)"))")
+}
+
+func authenticate(_ session: Session, _ entry: String, _ claimed: () -> Bool) throws -> Outcome {
+    guard claimed() else { return Outcome(ok: false, text: "network changed") }
+    let entryReply = try session.request(entry)
+    guard (200...299).contains(entryReply.status) else { throw Failure.unrecognized }
+    guard let branch = groups(branchLink, entryReply.text).first?[0] else {
         throw Failure.unrecognized
     }
-    let text = try session.request(branch, referer: entry).text
+    guard claimed() else { return Outcome(ok: false, text: "network changed") }
+    let branchReply = try session.request(branch, referer: entry)
+    guard (200...299).contains(branchReply.status) else { throw Failure.unrecognized }
+    let text = branchReply.text
     guard let form = hiddenForm(text) else {
         if text.contains(welcomeMark) {
             return Outcome(ok: true, text: "already authorized")
@@ -655,24 +777,25 @@ func authenticate(_ session: Session, _ entry: String) throws -> Outcome {
         throw Failure.unrecognized
     }
     let page = join(branch, form.action)
-    let consent = try consentFields(try session.request(page, data: form.fields, referer: branch).text)
+    guard claimed() else { return Outcome(ok: false, text: "network changed") }
+    let pageReply = try session.request(page, data: form.fields, referer: branch)
+    guard (200...299).contains(pageReply.status) else { throw Failure.unrecognized }
+    let consent = try consentFields(pageReply.text)
     guard lookup(consent, "firstflag") == "starbucks" else { throw Failure.unrecognized }
-    if (lookup(consent, "ssid") ?? "").lowercased().contains("secure") && (lookup(consent, "secure_id") ?? "").isEmpty {
+    if (lookup(consent, "ssid") ?? "").lowercased().contains("secure")
+        && (lookup(consent, "secure_id") ?? "").isEmpty
+    {
         throw Failure.unrecognized
     }
-    let sent = Outcome(ok: true, text: "authorized")
+    guard claimed() else { return Outcome(ok: false, text: "network changed") }
     let reply: Response
     do {
         reply = try session.request(join(page, consentPage), data: consent, referer: page, scripted: true)
     } catch Failure.network {
         session.trace("no response to consent request")
-        return sent
+        return Outcome(ok: true, text: "authorized")
     }
-    let code = groups(#""result_cd"\s*:\s*"(\w+)""#, reply.text).first?[0] ?? "unreadable"
-    if code != "0000" {
-        return Outcome(ok: false, text: "consent rejected (\(code))")
-    }
-    return sent
+    return consentOutcome(reply)
 }
 
 func probeOnline(_ ifindex: UInt32) -> Bool {
@@ -685,7 +808,9 @@ func awaitOpen(_ ifindex: UInt32, _ claimed: () -> Bool) -> Double? {
         if probeOnline(ifindex) {
             return now() - started
         }
-        Thread.sleep(forTimeInterval: 0.5)
+        if now() - started < openWait && claimed() {
+            Thread.sleep(forTimeInterval: 0.5)
+        }
     }
     return nil
 }
@@ -696,8 +821,10 @@ func process(_ ifindex: UInt32, _ trace: @escaping (String) -> Void, _ claimed: 
     if online(reply) {
         return Outcome(ok: true, text: "already online")
     }
-    guard let location = reply.header("Location").first else { throw Failure.unrecognized }
-    let outcome = try authenticate(session, join(probeURL, location))
+    guard (300...399).contains(reply.status), let location = reply.header("Location").first, !location.isEmpty else {
+        throw Failure.unrecognized
+    }
+    let outcome = try authenticate(session, join(probeURL, location), claimed)
     if !outcome.ok {
         return outcome
     }
@@ -729,18 +856,25 @@ func handle(_ interface: String, _ claimed: () -> Bool) -> Bool {
     let started = now()
     let ifindex = if_nametoindex(interface)
     guard ifindex != 0 else { return false }
+    var stillClaimed = true
+    func active() -> Bool {
+        if stillClaimed && !claimed() {
+            stillClaimed = false
+        }
+        return stillClaimed
+    }
     var trace: [String] = []
     var outcome: Outcome
     while true {
         trace = []
         do {
-            outcome = try process(ifindex, { trace.append($0) }, claimed)
+            outcome = try process(ifindex, { trace.append($0) }, active)
         } catch Failure.network(let reason) {
             trace.append("failed: \(reason)")
             outcome = Outcome(ok: false, text: "network unreachable")
-            if claimed() && now() - started < retryWindow {
+            if active() && now() - started < retryWindow {
                 Thread.sleep(forTimeInterval: 1)
-                continue
+                if active() { continue }
             }
         } catch {
             outcome = Outcome(ok: false, text: "unrecognized portal")
@@ -751,22 +885,30 @@ func handle(_ interface: String, _ claimed: () -> Bool) -> Bool {
         log("  \(line)")
     }
     log(outcome.text + String(format: " (%.1fs)", now() - started))
-    if !claimed() {
+    if !active() {
         return false
     }
-    if !outcome.ok && !probeOnline(ifindex) {
-        _ = execute("/usr/bin/open", [probeURL])
-        log("opened portal in browser")
-        return true
-    }
     if !outcome.ok {
+        let isOnline = probeOnline(ifindex)
+        if !active() {
+            return false
+        }
+        if !isOnline {
+            if execute("/usr/bin/open", [probeURL]).ok {
+                log("opened portal in browser")
+            } else {
+                log("cannot open portal in browser")
+            }
+            return true
+        }
         log("online anyway")
     }
-    _ = CNMarkPortalOnline(interface as CFString)
+    if !CNMarkPortalOnline(interface as CFString) {
+        log("cannot mark portal online")
+    }
     return true
 }
 
-@MainActor
 func stages() -> [String: String] {
     guard let store,
         let values = SCDynamicStoreCopyMultiple(store, nil, [stageKeys] as CFArray) as? [String: Any]
@@ -781,7 +923,6 @@ func stages() -> [String: String] {
     return result
 }
 
-@MainActor
 func react() {
     let waiting = Set(stages().filter { $0.value == claimedStage }.keys)
     settled.formIntersection(waiting)
@@ -792,21 +933,73 @@ func react() {
     }
 }
 
-func execute(_ path: String, _ arguments: [String]) -> (ok: Bool, output: Data) {
+func execute(
+    _ path: String, _ arguments: [String], environment: [String: String]? = nil
+) -> (ok: Bool, output: Data) {
     let child = Process()
     let output = Pipe()
     child.executableURL = URL(fileURLWithPath: path)
     child.arguments = arguments
+    if let environment {
+        child.environment = environment
+    }
+    child.standardInput = FileHandle.nullDevice
     child.standardOutput = output
     child.standardError = FileHandle.nullDevice
     guard (try? child.run()) != nil else { return (false, Data()) }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
+    let data = (try? output.fileHandleForReading.readToEnd()) ?? Data()
     child.waitUntilExit()
-    return (child.terminationStatus == 0, data)
+    return (child.terminationReason == .exit && child.terminationStatus == 0, data)
+}
+
+func brewEnvironment(
+    from base: [String: String] = ProcessInfo.processInfo.environment
+) -> [String: String] {
+    var env = base
+    if (env["HOME"] ?? "").isEmpty {
+        let home = NSHomeDirectory()
+        if !home.isEmpty {
+            env["HOME"] = home
+        }
+    }
+    env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+    env["HOMEBREW_API_UPDATED"] = "1"
+    env["HOMEBREW_NO_ANALYTICS"] = "1"
+    env["HOMEBREW_NO_ENV_HINTS"] = "1"
+    env.removeValue(forKey: "HOMEBREW_FORCE_API_AUTO_UPDATE")
+    env.removeValue(forKey: "HOMEBREW_ANALYTICS_DEBUG")
+    return env
+}
+
+func brewExecutable(
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    executablePath: String = CommandLine.arguments[0]
+) -> (path: String, prefix: [String]) {
+    var candidates = (environment["PATH"] ?? "")
+        .split(separator: ":")
+        .map { "\($0)/brew" }
+    if executablePath.contains("/") {
+        let sibling = URL(fileURLWithPath: executablePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("brew")
+            .path
+        candidates.append(sibling)
+    }
+    candidates += ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"]
+    for candidate in candidates {
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDirectory),
+            !isDirectory.boolValue, FileManager.default.isExecutableFile(atPath: candidate)
+        {
+            return (candidate, [])
+        }
+    }
+    return ("/usr/bin/env", ["brew"])
 }
 
 func brewService(_ arguments: String...) -> (ok: Bool, output: Data) {
-    execute("/usr/bin/env", ["brew", "services"] + arguments)
+    let brew = brewExecutable()
+    return execute(brew.path, brew.prefix + ["services"] + arguments, environment: brewEnvironment())
 }
 
 func fail(_ message: String) -> Int32 {
@@ -814,34 +1007,71 @@ func fail(_ message: String) -> Int32 {
     return 1
 }
 
+func serviceInfo(_ data: Data) -> [String: Any]? {
+    guard let services = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+        return nil
+    }
+    return services.first
+}
+
+func serviceStatus(from data: Data) -> String? {
+    guard let service = serviceInfo(data),
+        service["running"] is Bool || service["loaded"] is Bool || service["registered"] is Bool
+    else { return nil }
+    if service["running"] as? Bool == true {
+        if service["registered"] as? Bool == false {
+            return "freepass-wifi is on (not set to start at login)"
+        }
+        return "freepass-wifi is on"
+    }
+    if service["loaded"] as? Bool == true {
+        return "freepass-wifi is on but not running"
+    }
+    if service["registered"] as? Bool == true {
+        return "freepass-wifi is off (still set to start at login)"
+    }
+    return "freepass-wifi is off"
+}
+
 func report() -> Int32 {
     let result = brewService("info", serviceName, "--json")
-    guard result.ok,
-        let services = try? JSONSerialization.jsonObject(with: result.output) as? [[String: Any]],
-        let service = services.first
-    else { return fail("cannot read service status") }
-    if service["running"] as? Bool == true {
-        print("freepass-wifi is on")
-    } else if service["loaded"] as? Bool == true {
-        print("freepass-wifi is on but not running")
-    } else {
-        print("freepass-wifi is off")
+    guard result.ok, let status = serviceStatus(from: result.output) else {
+        return fail("cannot read service status")
     }
+    print(status)
     return 0
 }
 
 func commandOn() -> Int32 {
-    brewService("restart", serviceName).ok ? report() : fail("cannot start service")
+    let info = brewService("info", serviceName, "--json")
+    if info.ok, let service = serviceInfo(info.output),
+        service["loaded"] as? Bool == true, service["registered"] as? Bool == false
+    {
+        guard brewService("stop", serviceName).ok, brewService("start", serviceName).ok else {
+            return fail("cannot start service")
+        }
+        return report()
+    }
+    return brewService("restart", serviceName).ok ? report() : fail("cannot start service")
 }
 
 func commandOff() -> Int32 {
     brewService("stop", serviceName).ok ? report() : fail("cannot stop service")
 }
 
-@MainActor
 func commandRun() -> Int32 {
     guard let created = SCDynamicStoreCreate(
-            nil, serviceName as CFString, { _, _, _ in MainActor.assumeIsolated { react() } }, nil),
+        nil, serviceName as CFString,
+        { _, changedKeys, _ in
+            if CFArrayGetCount(changedKeys) == 0 {
+                settled.removeAll()
+                if !CNSetSupportedSSIDs(ssids as CFArray) {
+                    log("cannot claim SSIDs")
+                    exit(1)
+                }
+            }
+            react()
+        }, nil),
         SCDynamicStoreSetNotificationKeys(created, nil, [stageKeys] as CFArray),
         SCDynamicStoreSetDispatchQueue(created, .main)
     else {
@@ -849,8 +1079,9 @@ func commandRun() -> Int32 {
         return 1
     }
     store = created
-    if !CNSetSupportedSSIDs(ssids as CFArray) {
+    guard CNSetSupportedSSIDs(ssids as CFArray) else {
         log("cannot claim SSIDs")
+        return 1
     }
     log("started")
     react()
@@ -862,7 +1093,7 @@ switch Array(CommandLine.arguments.dropFirst()) {
 case ["on"]: exit(commandOn())
 case ["off"]: exit(commandOff())
 case ["status"]: exit(report())
-case ["run"]: exit(MainActor.assumeIsolated { commandRun() })
+case ["run"]: exit(commandRun())
 case ["-h"], ["--help"]: print(usage)
 default:
     FileHandle.standardError.write(Data((usage + "\n").utf8))
