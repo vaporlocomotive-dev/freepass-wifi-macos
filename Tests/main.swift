@@ -555,9 +555,24 @@ do {
     let manyCookieStart = now()
     manyCookieSession.collectCookies(from: Response(status: 200, headers: [], body: Data(manyCookieBody.utf8)))
     let manyCookieElapsed = now() - manyCookieStart
-    checkEqual(manyCookieSession.cookies.count, 5_000, "collectCookies stores 5k unique cookies")
-    checkEqual(manyCookieSession.cookies.last?.value, "v4999", "collectCookies preserves insertion order for last cookie")
+    checkEqual(manyCookieSession.cookies.count, maxCookies, "collectCookies caps unique cookies at \(maxCookies)")
+    checkEqual(manyCookieSession.cookies.last?.key, "k\(maxCookies - 1)", "collectCookies keeps first \(maxCookies) cookies")
+    checkEqual(manyCookieSession.cookies.last?.value, "v\(maxCookies - 1)", "collectCookies preserves insertion order for capped cookies")
     check(manyCookieElapsed < 1.0, "collectCookies completes linearly on 5k unique cookies (\(manyCookieElapsed)s)")
+
+    manyCookieSession.storeCookie("k0", "updated")
+    checkEqual(lookup(manyCookieSession.cookies, "k0"), "updated", "storeCookie allows updating existing cookie at count cap")
+
+    let byteCapSession = Session(0)
+    byteCapSession.storeCookie("a", String(repeating: "x", count: maxCookieBytes - 1))
+    checkEqual(byteCapSession.cookies.count, 1, "storeCookie accepts cookie filling exact \(maxCookieBytes)-byte cap")
+    byteCapSession.storeCookie("b", "y")
+    checkEqual(byteCapSession.cookies.count, 1, "storeCookie rejects new cookie exceeding \(maxCookieBytes)-byte cap")
+    byteCapSession.storeCookie("a", String(repeating: "z", count: maxCookieBytes))
+    checkEqual(lookup(byteCapSession.cookies, "a")?.count, maxCookieBytes - 1, "storeCookie preserves previous value when update exceeds \(maxCookieBytes)-byte cap")
+    byteCapSession.storeCookie("a", "short")
+    byteCapSession.storeCookie("b", "ok")
+    checkEqual(byteCapSession.cookies.count, 2, "storeCookie reclaims bytes after shrinking existing cookie")
 }
 
 // MARK: 7. hiddenForm
@@ -1039,8 +1054,36 @@ do {
     )
     check(now() - noContentStart < 1.0 && keepAlive204.body.isEmpty, "receive returns promptly for keep-alive 204 without CL")
 
+    for statusLine in ["HTTP/1.1 100 Continue", "HTTP/1.1 204 No Content", "HTTP/1.1 304 Not Modified"] {
+        let start = now()
+        let reply = try receiveFromPeer(
+            [(Data("\(statusLine)\r\nContent-Length: 100\r\n\r\n".utf8), 0)],
+            deadline: start + 2.0,
+            closeAfterWrite: false
+        )
+        check(now() - start < 1.0 && reply.body.isEmpty, "receive ignores Content-Length on \(statusLine)")
+    }
+    let reply204TE = try receiveFromPeer(
+        [(Data("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n".utf8), 0)],
+        deadline: now() + 2.0,
+        closeAfterWrite: false
+    )
+    check(reply204TE.status == 204 && reply204TE.body.isEmpty, "receive returns immediately for 204 despite TE+CL")
+
     let upperChunked = try receiveRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\n2\r\nok\r\n0;ext=1\r\n\r\n")
     checkEqual(upperChunked.text, "ok", "receive accepts uppercase CHUNKED and 0-chunk extension")
+
+    checkThrows("receive rejects bare CR in chunk-size extension", {
+        _ = try receiveRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2;ext=a\rb\r\nok\r\n0\r\n\r\n")
+    }, verify: isNetwork("AmbiguousFraming"))
+
+    checkThrows("receive rejects bare CR in terminating chunk extension", {
+        _ = try receiveRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0;ext=a\rb\r\n\r\n")
+    }, verify: isNetwork("AmbiguousFraming"))
+
+    checkThrows("receive rejects bare CR in chunk trailer line", {
+        _ = try receiveRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\r\n0\r\n\r\n")
+    }, verify: isNetwork("AmbiguousFraming"))
 
     checkThrows("receive rejects gzip, chunked Transfer-Encoding", {
         _ = try receiveRaw("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n")

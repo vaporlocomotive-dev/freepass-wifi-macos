@@ -22,10 +22,12 @@ let openWait = 30.0
 let retryWindow = 10.0
 let maxHeaderBytes = 65_536
 let maxBodyBytes = 1_048_576
+let maxCookies = 64
+let maxCookieBytes = 16_384
 let secretKeys: Set = ["id", "ip", "mac", "ap_mac"]
 
-nonisolated(unsafe) var store: SCDynamicStore?
-nonisolated(unsafe) var settled = Set<String>()
+var store: SCDynamicStore?
+var settled = Set<String>()
 
 let usage = """
     usage: freepass-wifi {on,off,status}
@@ -421,7 +423,7 @@ func receive(_ socket: Int32, deadline: Double = now() + Double(httpTimeout)) th
                 if raw.last == UInt8(ascii: "\r") {
                     raw = raw.dropLast()
                 }
-                if limit != nil && raw.contains(UInt8(ascii: "\r")) {
+                if raw.contains(UInt8(ascii: "\r")) {
                     throw Failure.network("AmbiguousFraming")
                 }
                 let result = String(decoding: raw, as: UTF8.self)
@@ -471,6 +473,9 @@ func receive(_ socket: Int32, deadline: Double = now() + Double(httpTimeout)) th
         response.headers.append(
             (name, header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)))
     }
+    if (100...199).contains(response.status) || response.status == 204 || response.status == 304 {
+        return response
+    }
     let transferEncodings = response.header("Transfer-Encoding")
     let contentLengths = response.header("Content-Length")
     if !transferEncodings.isEmpty && !contentLengths.isEmpty {
@@ -518,9 +523,7 @@ func receive(_ socket: Int32, deadline: Double = now() + Double(httpTimeout)) th
             throw Failure.network("ResponseTooLarge")
         }
         response.body = try take(count: length)
-    } else if (100...199).contains(response.status) || response.status == 204 || response.status == 304
-        || ((300...399).contains(response.status) && response.header("Location").contains { !$0.isEmpty })
-    {
+    } else if (300...399).contains(response.status) && response.header("Location").contains(where: { !$0.isEmpty }) {
         return response
     } else {
         while !closed {
@@ -542,6 +545,7 @@ class Session {
     let trace: (String) -> Void
     var cookies: Fields = []
     private var cookieIndex: [String: Int] = [:]
+    private var cookieBytes = 0
     var count = 0
 
     init(_ ifindex: UInt32, trace: @escaping (String) -> Void = { _ in }) {
@@ -555,6 +559,13 @@ class Session {
         guard !name.isEmpty, !hasUnsafeCookieNameChars(name), !hasUnsafeCookieValueChars(value) else {
             return
         }
+        let existingIndex = cookieIndex[name]
+        if cookies.count >= maxCookies && existingIndex == nil { return }
+        let previousBytes = existingIndex.map { name.utf8.count + cookies[$0].value.utf8.count } ?? 0
+        let entryBytes = name.utf8.count + value.utf8.count
+        let remaining = maxCookieBytes - (cookieBytes - previousBytes)
+        guard entryBytes <= remaining else { return }
+        cookieBytes = cookieBytes - previousBytes + entryBytes
         assign(&cookies, &cookieIndex, name, value)
     }
 
@@ -909,6 +920,7 @@ func handle(_ interface: String, _ claimed: () -> Bool) -> Bool {
     return true
 }
 
+@MainActor
 func stages() -> [String: String] {
     guard let store,
         let values = SCDynamicStoreCopyMultiple(store, nil, [stageKeys] as CFArray) as? [String: Any]
@@ -923,6 +935,7 @@ func stages() -> [String: String] {
     return result
 }
 
+@MainActor
 func react() {
     let waiting = Set(stages().filter { $0.value == claimedStage }.keys)
     settled.formIntersection(waiting)
@@ -1059,18 +1072,21 @@ func commandOff() -> Int32 {
     brewService("stop", serviceName).ok ? report() : fail("cannot stop service")
 }
 
+@MainActor
 func commandRun() -> Int32 {
     guard let created = SCDynamicStoreCreate(
         nil, serviceName as CFString,
         { _, changedKeys, _ in
-            if CFArrayGetCount(changedKeys) == 0 {
-                settled.removeAll()
-                if !CNSetSupportedSSIDs(ssids as CFArray) {
-                    log("cannot claim SSIDs")
-                    exit(1)
+            MainActor.assumeIsolated {
+                if CFArrayGetCount(changedKeys) == 0 {
+                    settled.removeAll()
+                    if !CNSetSupportedSSIDs(ssids as CFArray) {
+                        log("cannot claim SSIDs")
+                        exit(1)
+                    }
                 }
+                react()
             }
-            react()
         }, nil),
         SCDynamicStoreSetNotificationKeys(created, nil, [stageKeys] as CFArray),
         SCDynamicStoreSetDispatchQueue(created, .main)
@@ -1093,7 +1109,7 @@ switch Array(CommandLine.arguments.dropFirst()) {
 case ["on"]: exit(commandOn())
 case ["off"]: exit(commandOff())
 case ["status"]: exit(report())
-case ["run"]: exit(commandRun())
+case ["run"]: exit(MainActor.assumeIsolated { commandRun() })
 case ["-h"], ["--help"]: print(usage)
 default:
     FileHandle.standardError.write(Data((usage + "\n").utf8))
