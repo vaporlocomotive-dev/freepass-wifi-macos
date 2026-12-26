@@ -321,7 +321,7 @@ func connectBound(_ host: String, _ ifindex: UInt32, deadline: Double) throws ->
             }
         }
         if connected != 0 {
-            guard errno == EINPROGRESS else { throw systemFailure() }
+            guard errno == EINPROGRESS || errno == EINTR else { throw systemFailure() }
             try waitSocket(socket, Int16(POLLOUT), deadline: deadline)
             var error: Int32 = 0
             var length = socklen_t(MemoryLayout<Int32>.size)

@@ -1143,6 +1143,9 @@ do {
     checkThrows("resolve rejects host containing NUL", {
         _ = try resolve("127.0.0.1\0evil", lo0, deadline: now() + 1.0)
     }, verify: isNetwork("invalid lookup"))
+    checkThrows("connectBound rejects ifindex 0", {
+        _ = try connectBound("127.0.0.1", 0, deadline: now() + 1.0)
+    }, verify: isNetwork("invalid interface"))
 }
 
 // MARK: 13. online(_:)
